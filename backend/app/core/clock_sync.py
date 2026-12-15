@@ -48,13 +48,18 @@ def compute_broker_offset_sec(tick_time_epoch: Optional[int] = None, system_utc_
     """
     if tick_time_epoch is None:
         try:
-            import MetaTrader5 as mt5
-            if mt5.terminal_info():
-                for s in ["EURUSD#", "EURUSD", "GOLD#", "GOLD", "OILCash#", "OILCash", "BTCUSD#"]:
-                    t = mt5.symbol_info_tick(s)
-                    if t and t.time:
-                        tick_time_epoch = t.time
-                        break
+            from backend.app.mt5_bridge.mt5_actor import mt5_actor
+
+            def _read_tick_epoch():
+                import MetaTrader5 as mt5
+                if mt5.terminal_info():
+                    for s in ["EURUSD#", "EURUSD", "GOLD#", "GOLD", "OILCash#", "OILCash", "BTCUSD#"]:
+                        t = mt5.symbol_info_tick(s)
+                        if t and t.time:
+                            return t.time
+                return None
+
+            tick_time_epoch = mt5_actor.execute_sync(_read_tick_epoch)
         except Exception:
             pass
 
@@ -118,4 +123,46 @@ def is_rollover_period(broker_dt: Optional[datetime] = None, offset_sec: Optiona
     time_minutes = b_dt.hour * 60 + b_dt.minute
     # 23:50 is 1430 minutes; 01:10 is 70 minutes
     return time_minutes >= 1430 or time_minutes < 70
+
+
+def get_bar_time_offset_sec() -> int:
+    """Seconds by which MT5 bar/server epoch labels are AHEAD of true UTC (XM: 7200 winter / 10800 summer).
+
+    MT5 returns bar times as broker SERVER wall-clock epochs, not UTC. This derives the live offset from a
+    fresh tick, but only accepts it when it is a whole-hour value within +-1h of the configured
+    BROKER_TZ_OFFSET_SEC (a stale weekend tick must never yield a bogus offset); otherwise the configured
+    value is used.
+    """
+    fallback = int(settings.BROKER_TZ_OFFSET_SEC)
+    try:
+        from backend.app.mt5_bridge.mt5_actor import mt5_actor
+
+        def _read_bar_offset():
+            import MetaTrader5 as mt5
+            if mt5.terminal_info():
+                now_epoch = int(now_utc().timestamp())
+                for s in ["EURUSD#", "EURUSD", "GOLD#", "GOLD", "BTCUSD#", "BTCUSD"]:
+                    t = mt5.symbol_info_tick(s)
+                    if t and t.time:
+                        raw = int(t.time) - now_epoch
+                        rounded = int(round(raw / 3600.0) * 3600)
+                        if abs(raw - rounded) <= 1200 and abs(rounded - fallback) <= 3600:
+                            return rounded
+                        break
+            return None
+
+        live_off = mt5_actor.execute_sync(_read_bar_offset)
+        if live_off is not None:
+            return live_off
+    except Exception:
+        pass
+    return fallback
+
+
+def mt5_epochs_to_utc(epochs, offset_sec: Optional[int] = None):
+    """Convert MT5 bar epoch labels (broker server time) to a true-UTC pandas datetime Series/Index."""
+    import pandas as pd
+
+    off = int(offset_sec) if offset_sec is not None else get_bar_time_offset_sec()
+    return pd.to_datetime(epochs - off, unit="s", utc=True)
 

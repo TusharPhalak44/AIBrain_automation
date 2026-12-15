@@ -3,7 +3,7 @@
 import urllib.parse
 from sqlalchemy.orm import Session
 from backend.app.db.models import TradingPairBot
-from backend.app.core.instruments import INSTRUMENT_UNIVERSE, resolve_mt5_symbol
+from backend.app.core.instruments import INSTRUMENT_UNIVERSE
 
 XM_ACTIVE_SYMBOLS = list(INSTRUMENT_UNIVERSE.keys())
 
@@ -37,9 +37,12 @@ def resolve_broker_symbol(symbol: str, db: Session) -> str:
     if pair_stripped:
         return pair_stripped.symbol
 
-    # 4. Check INSTRUMENT_UNIVERSE aliases
+    # 4. Check INSTRUMENT_UNIVERSE aliases (case-insensitive for mixed-case OILCash#/BRENTCash#)
     for canon_sym, spec in INSTRUMENT_UNIVERSE.items():
-        if unquoted in spec.aliases or stripped in spec.aliases or with_hash in spec.aliases:
+        upper_aliases = {a.upper() for a in spec.aliases}
+        upper_aliases.add(canon_sym.upper())
+        upper_aliases.add(canon_sym.rstrip("#").upper())
+        if unquoted in upper_aliases or stripped in upper_aliases or with_hash in upper_aliases:
             return canon_sym
 
     return f"{stripped}#" if not unquoted.endswith("#") else unquoted

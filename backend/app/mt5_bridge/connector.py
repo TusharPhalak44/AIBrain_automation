@@ -1,8 +1,10 @@
 """MT5 Terminal Connector, Pair Specs Synchronizer & Demo/Live Guard."""
 
+from datetime import datetime, timedelta
 import logging
 from decimal import Decimal
 from pathlib import Path
+import secrets
 from typing import Any, Dict, List, Optional, Tuple
 from backend.app.core.config import settings
 from backend.app.core.crypto_vault import crypto_vault
@@ -26,6 +28,30 @@ def resolve_terminal_path(profile_path: Optional[str] = None) -> str:
         if Path(p).exists():
             return p
     return settings.XM_MT5_TERMINAL_PATH
+
+
+
+def _send_close_with_filling_fallback(mt5_mod: Any, req: Dict[str, Any], symbol: str) -> Any:
+    """[FIX] Send a close request with the symbol's supported filling mode, falling back through
+    IOC -> FOK -> RETURN. Close requests previously omitted `type_filling`, so on symbols that do not
+    support the terminal default the emergency flatten / 1-click close was rejected by the broker."""
+    from backend.app.mt5_bridge.order_executor import select_filling_mode
+
+    info = mt5_mod.symbol_info(symbol)
+    primary = select_filling_mode(mt5_mod, info)
+    req = dict(req)
+    req["type_filling"] = primary
+    res = mt5_mod.order_send(req)
+    if res is not None and res.retcode == mt5_mod.TRADE_RETCODE_DONE:
+        return res
+    for alt in (mt5_mod.ORDER_FILLING_IOC, mt5_mod.ORDER_FILLING_FOK, mt5_mod.ORDER_FILLING_RETURN):
+        if alt == primary:
+            continue
+        req["type_filling"] = alt
+        res = mt5_mod.order_send(req)
+        if res is not None and res.retcode == mt5_mod.TRADE_RETCODE_DONE:
+            return res
+    return res
 
 
 class MT5Connector:
@@ -56,36 +82,52 @@ class MT5Connector:
             term_path_candidate = terminal_path_override or profile.terminal_path
             terminal_path = resolve_terminal_path(term_path_candidate)
             login = login_override if login_override is not None else (int(profile.login_id) if profile.login_id else None)
-            server = server_override or profile.server_name
+            server = (server_override if server_override is not None else (profile.server_name or "")).strip()
             password = password_override or (crypto_vault.decrypt_secret(profile.password_enc) if profile.password_enc else None)
+
+        # Strictly require credentials configured in Settings (never fall back to hardcoded/ambient terminal login)
+        missing_fields = []
+        if not login:
+            missing_fields.append("Login ID")
+        if not server:
+            missing_fields.append("Server Name")
+        if not password:
+            missing_fields.append("Password")
+        if missing_fields:
+            return (
+                False,
+                f"MT5 credentials not configured in Settings for {account_type.upper()} profile "
+                f"(missing: {', '.join(missing_fields)}). Configure them in Settings -> MT5 Profiles.",
+            )
 
         if not Path(terminal_path).exists():
             return False, f"MT5 terminal executable not found at: {terminal_path}"
 
         def _do_init():
-            kwargs = {"path": terminal_path, "timeout": 60000}
-            if login and password and server:
-                kwargs["login"] = int(login)
-                kwargs["password"] = password
-                kwargs["server"] = server
+            kwargs = {
+                "path": terminal_path,
+                "login": int(login),
+                "password": password,
+                "server": server,
+                "timeout": 60000,
+            }
 
             ok = mt5.initialize(**kwargs)
             if not ok:
                 err = mt5.last_error()
-                # If login failed or terminal already running, retry attaching without explicit login
-                if "login" in kwargs:
-                    logger.info("Retrying MT5 initialize without credentials to attach to active terminal...")
-                    ok = mt5.initialize(path=terminal_path, timeout=60000)
+                return False, f"MT5 initialize failed for login {login} on '{server}': {err}"
 
-            if not ok:
-                err = mt5.last_error()
-                return False, f"MT5 initialize failed: {err}"
-
-            # Verify terminal account info
+            # Verify terminal authenticated to the exact configured account
             acc_info = mt5.account_info()
             if not acc_info:
                 err = mt5.last_error()
                 return False, f"MT5 account_info failed: {err}"
+            if int(acc_info.login) != int(login):
+                mt5.shutdown()
+                return (
+                    False,
+                    f"MT5 account mismatch: Settings requested login {login}, but terminal logged into {acc_info.login}.",
+                )
 
             return True, acc_info
 
@@ -99,8 +141,12 @@ class MT5Connector:
         self.connected_account_type = account_type.upper()
         self.is_connected = True
 
-        # Update profile stats in MySQL
+        # Update profile stats in MySQL (and clear stale is_connected on the other profile)
         with SessionLocal() as db:
+            from backend.app.db.models import AppSettings
+            db.query(MT5AccountProfile).filter(
+                MT5AccountProfile.account_type != account_type.upper()
+            ).update({"is_connected": False})
             profile = db.query(MT5AccountProfile).filter_by(account_type=account_type.upper()).first()
             if profile:
                 profile.is_connected = True
@@ -109,7 +155,12 @@ class MT5Connector:
                 profile.leverage = int(acc_info.leverage)
                 profile.login_id = int(acc_info.login)
                 profile.updated_at_utc = now_utc()
-                db.commit()
+            if account_type.upper() == "DEMO":
+                st = db.query(AppSettings).filter_by(id=1).first()
+                if st and st.active_account_type != "DEMO":
+                    st.active_account_type = "DEMO"
+                    st.updated_at_utc = now_utc()
+            db.commit()
 
         # Synchronize XM symbol specs in background
         try:
@@ -162,10 +213,12 @@ class MT5Connector:
                     "magic": p.magic,
                     "volume": p.volume,
                     "price_open": p.price_open,
+                    "price_current": float(getattr(p, "price_current", p.price_open)),
                     "sl": p.sl,
                     "tp": p.tp,
                     "profit": p.profit,
                     "swap": p.swap,
+                    "comment": str(getattr(p, "comment", "") or ""),
                 })
             return res
 
@@ -190,6 +243,7 @@ class MT5Connector:
                     "ticket": o.ticket,
                     "symbol": o.symbol,
                     "type": otype,
+                    "type_desc": otype,
                     "magic": o.magic,
                     "volume": float(o.volume_initial),
                     "price_open": float(o.price_open),
@@ -234,7 +288,7 @@ class MT5Connector:
                     "magic": pos.magic,
                     "comment": "PANIC_CLOSE",
                 }
-                res = mt5.order_send(req)
+                res = _send_close_with_filling_fallback(mt5, req, pos.symbol)
                 if res and res.retcode == mt5.TRADE_RETCODE_DONE:
                     closed_count += 1
                 else:
@@ -287,7 +341,7 @@ class MT5Connector:
                 "magic": pos.magic,
                 "comment": "Portal 1-Click Close",
             }
-            res = mt5.order_send(req)
+            res = _send_close_with_filling_fallback(mt5, req, pos.symbol)
             if not res or res.retcode != mt5.TRADE_RETCODE_DONE:
                 err = res.comment if res else str(mt5.last_error())
                 return False, f"Close failed: retcode={res.retcode if res else 'None'} ({err})"
@@ -311,12 +365,14 @@ class MT5Connector:
         if target not in ("DEMO", "LIVE"):
             return False, {"error": "INVALID_ACCOUNT_TYPE", "message": "Must be DEMO or LIVE"}
 
-        # Strict token guard for LIVE switch
-        if target == "LIVE" and confirm_token != "CONFIRM_LIVE_TRADING":
-            return False, {
-                "error": "CONFIRM_TOKEN_REQUIRED",
-                "message": "Switching to LIVE requires explicit confirm_token='CONFIRM_LIVE_TRADING'.",
-            }
+        # Strict single-use, time-limited LIVE challenge guard (Phase 0.2)
+        if target == "LIVE":
+            ok_challenge, err_msg = live_challenge_manager.validate_and_consume(confirm_token)
+            if not ok_challenge:
+                return False, {
+                    "error": "LIVE_CHALLENGE_REQUIRED",
+                    "message": err_msg,
+                }
 
         # Check existing positions on currently open terminal
         if self.is_connected:
@@ -343,6 +399,21 @@ class MT5Connector:
         # Connect to new profile
         ok, msg = await self.connect(target)
         if not ok:
+            if target == "DEMO":
+                from backend.app.db.session import SessionLocal
+                from backend.app.db.models import AppSettings
+                with SessionLocal() as db:
+                    settings_rec = db.query(AppSettings).filter_by(id=1).first()
+                    if settings_rec:
+                        settings_rec.active_account_type = "DEMO"
+                        settings_rec.updated_at_utc = now_utc()
+                        db.commit()
+                return True, {
+                    "status": "SUCCESS",
+                    "active_account_type": "DEMO",
+                    "mt5_connected": False,
+                    "message": f"Switched active account to DEMO (MT5 offline: {msg}).",
+                }
             return False, {"error": "CONNECTION_FAILED", "message": msg}
 
         # Update singleton AppSettings active_account_type
@@ -353,13 +424,21 @@ class MT5Connector:
             settings_rec = db.query(AppSettings).filter_by(id=1).first()
             if settings_rec:
                 settings_rec.active_account_type = target
+                if target == "LIVE":
+                    # Real-money safety: never let an AUTO session that was running on DEMO start trading the
+                    # LIVE account the instant the connection succeeds. The user must re-arm explicitly.
+                    settings_rec.execution_mode = "HALTED"
                 settings_rec.updated_at_utc = now_utc()
                 db.commit()
 
+        msg = f"Successfully switched to {target} trading profile."
+        if target == "LIVE":
+            msg += " Execution mode was set to HALTED for safety - re-arm AUTO manually when ready."
         return True, {
             "status": "SUCCESS",
             "active_account_type": target,
-            "message": f"Successfully switched to {target} trading profile.",
+            "execution_mode": "HALTED" if target == "LIVE" else None,
+            "message": msg,
         }
 
     async def sync_xm_pair_specs(self) -> Dict[str, Any]:
@@ -418,5 +497,59 @@ class MT5Connector:
         return await mt5_actor.execute(PriorityLevel.P2_QUOTES_HISTORY, _read_specs)
 
 
+class LiveChallengeManager:
+    """Issues single-use, time-limited (60s) server challenges for switching to LIVE trading."""
+
+    def __init__(self, ttl_seconds: int = 60):
+        self._ttl_seconds = ttl_seconds
+        self._active_code: Optional[str] = None
+        self._expires_at: Optional[datetime] = None
+
+    def issue_challenge(self, ttl_seconds: Optional[int] = None) -> Dict[str, Any]:
+        ttl = int(ttl_seconds if ttl_seconds is not None else self._ttl_seconds)
+        code = secrets.token_hex(3).upper()
+        now = now_utc()
+        expires = now + timedelta(seconds=ttl)
+        self._active_code = code
+        self._expires_at = expires
+        return {
+            "challenge_code": code,
+            "required_input": f"LIVE {code}",
+            "expires_in_sec": ttl,
+            "expires_at_utc": expires.isoformat(),
+        }
+
+    def validate_and_consume(self, confirm_token: Optional[str]) -> Tuple[bool, str]:
+        code = self._active_code
+        expires = self._expires_at
+        # Strictly single-use: always consume/invalidate on validation attempt
+        self._active_code = None
+        self._expires_at = None
+
+        if not code or not expires:
+            return (
+                False,
+                "No active LIVE confirmation challenge. Call POST /api/accounts/live-challenge first.",
+            )
+        if now_utc() > expires:
+            return (
+                False,
+                "LIVE confirmation challenge expired (60s limit). Request a new challenge.",
+            )
+        provided = (confirm_token or "").strip()
+        expected = f"LIVE {code}"
+        if not secrets.compare_digest(provided, expected):
+            return (
+                False,
+                "Invalid LIVE confirmation challenge code. Type 'LIVE <CODE>' exactly as issued.",
+            )
+        return True, "OK"
+
+    def clear(self) -> None:
+        self._active_code = None
+        self._expires_at = None
+
+
+live_challenge_manager = LiveChallengeManager(ttl_seconds=60)
 mt5_connector = MT5Connector()
 

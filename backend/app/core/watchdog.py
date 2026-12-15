@@ -10,13 +10,12 @@ import asyncio
 import ctypes
 import json
 import logging
-import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, List, Optional
 from sqlalchemy import text
-from backend.app.core.config import settings, DATA_DIR
+from backend.app.core.config import settings
 from backend.app.core.clock_sync import now_utc
 
 logger = logging.getLogger(__name__)
@@ -53,6 +52,9 @@ class WatchdogService:
         self._task: Optional[asyncio.Task] = None
         self.cached_telegram_token: Optional[str] = None
         self.cached_admin_chat_id: Optional[str] = None
+        self.ea_heartbeats: Dict[str, datetime] = {}
+        self._terminal_files_dir: Optional[Path] = None
+        self._last_ea_db_sync: Optional[datetime] = None
 
     def spool_closed_deal(self, deal_data: Dict[str, Any]) -> bool:
         """
@@ -180,13 +182,154 @@ class WatchdogService:
         except Exception:
             return False
 
-    async def check_mt5(self) -> bool:
-        """Check MT5 terminal connection state."""
-        try:
-            import MetaTrader5 as mt5
+    def write_python_heartbeat(
+        self,
+        heartbeat_dir: Optional[Path] = None,
+        execution_mode: Optional[str] = None,
+        daily_dd_limit_pct: Optional[float] = None,
+        heartbeat_timeout_sec: Optional[int] = None,
+    ) -> Optional[Path]:
+        """Write atomic 5-second Python->EA heartbeat JSON file for MT5 EA dead-man switch."""
+        import os
 
-            loop = asyncio.get_running_loop()
-            term_info = await loop.run_in_executor(None, mt5.terminal_info)
+        try:
+            target_dir = Path(heartbeat_dir) if heartbeat_dir is not None else self.resolve_mt5_files_dir()
+            target_dir.mkdir(parents=True, exist_ok=True)
+            mode_val = execution_mode
+            dd_val = daily_dd_limit_pct
+            timeout_val = heartbeat_timeout_sec
+            if mode_val is None or dd_val is None or timeout_val is None:
+                try:
+                    from backend.app.db.models import AppSettings
+                    from backend.app.db.session import SessionLocal
+                    with SessionLocal() as db:
+                        st = db.query(AppSettings).filter_by(id=1).first()
+                        if st:
+                            mode_val = mode_val or st.execution_mode
+                            dd_val = float(st.daily_dd_limit_pct) if dd_val is None else float(dd_val)
+                            timeout_val = int(getattr(st, "ea_heartbeat_timeout_sec", 120) or 120) if timeout_val is None else int(timeout_val)
+                except Exception:
+                    pass
+            dd_f = float(dd_val if dd_val is not None else 2.0)
+            timeout_i = int(timeout_val if timeout_val is not None else 120)
+            now = now_utc()
+            payload = {
+                "timestamp_utc": now.isoformat(),
+                "epoch_utc": int(now.timestamp()),
+                "db_healthy": bool(self.db_healthy),
+                "mt5_healthy": bool(self.mt5_healthy),
+                "execution_mode": str(mode_val or "MONITOR"),
+                "daily_dd_limit_pct": round(dd_f, 2),
+                "ea_backstop_dd_pct": round(dd_f + 1.0, 2),
+                "heartbeat_timeout_sec": timeout_i,
+            }
+            hb_path = target_dir / "python_heartbeat.json"
+            tmp_path = target_dir / "python_heartbeat.json.tmp"
+            tmp_path.write_text(json.dumps(payload), encoding="utf-8")
+            os.replace(tmp_path, hb_path)
+            return hb_path
+        except Exception as e:
+            logger.debug(f"Python->EA heartbeat write note: {e}")
+            return None
+
+    def resolve_mt5_files_dir(self) -> Path:
+        """Folder the EA actually reads/writes (`<terminal data_path>/MQL5/Files`).
+
+        Uses MT5_FILES_DIR when configured; otherwise asks the connected terminal for its data path,
+        so the Python heartbeat lands where PairChartBot.mq5 looks for it. Falls back to the local
+        data folder only when neither is available.
+        """
+        configured = (getattr(settings, "MT5_FILES_DIR", "") or "").strip()
+        if configured:
+            return settings.mt5_files_path
+        cached = getattr(self, "_terminal_files_dir", None)
+        if cached is not None:
+            return cached
+        try:
+            from backend.app.mt5_bridge.connector import mt5_connector
+
+            if mt5_connector.is_connected:
+                from backend.app.mt5_bridge.mt5_actor import mt5_actor
+
+                def _info():
+                    import MetaTrader5 as mt5
+                    return mt5.terminal_info()
+
+                info = mt5_actor.execute_sync(_info)
+                data_path = getattr(info, "data_path", None) if info is not None else None
+                if data_path:
+                    files_dir = Path(data_path) / "MQL5" / "Files"
+                    if files_dir.is_dir():
+                        self._terminal_files_dir = files_dir
+                        logger.info(f"MT5 EA file bridge folder resolved to {files_dir}")
+                        return files_dir
+        except Exception as exc:
+            logger.debug(f"MT5 Files folder resolve note: {exc}")
+        return settings.mt5_files_path
+
+    def read_ea_heartbeats(self, files_dir: Optional[Path] = None) -> Dict[str, datetime]:
+        """Read PairChartBot `chartbot_<symbol>.json` files; return {chart symbol: last write UTC}.
+
+        File modification time is used (not the EA's broker-server TimeCurrent) so the age is true UTC.
+        """
+        out: Dict[str, datetime] = {}
+        try:
+            folder = Path(files_dir) if files_dir is not None else self.resolve_mt5_files_dir()
+            for f in folder.glob("chartbot_*.json"):
+                try:
+                    payload = json.loads(f.read_text(encoding="utf-8", errors="ignore") or "{}")
+                    sym = str(payload.get("symbol") or "").strip()
+                    if not sym:
+                        sym = f.stem[len("chartbot_"):].replace("_hash", "#")
+                    out[sym.upper()] = datetime.fromtimestamp(f.stat().st_mtime, tz=timezone.utc)
+                except Exception as exc:
+                    logger.debug(f"EA heartbeat file {f.name} unreadable: {exc}")
+        except Exception as exc:
+            logger.debug(f"EA heartbeat scan note: {exc}")
+        self.ea_heartbeats = out
+        return out
+
+    def sync_ea_heartbeats_to_db(self, session, heartbeats: Optional[Dict[str, datetime]] = None) -> int:
+        """Persist the latest EA heartbeat per trading pair (exact chart symbol match only).
+
+        An EA on `GOLD` does not protect `GOLD#` positions (it filters by `_Symbol`), so only an exact
+        match counts; pairs without one keep a NULL / old heartbeat and show as unprotected.
+        """
+        from backend.app.db.models import TradingPairBot
+
+        hb = heartbeats if heartbeats is not None else self.ea_heartbeats
+        updated = 0
+        for pair in session.query(TradingPairBot).all():
+            ts = hb.get(str(pair.symbol or "").upper())
+            if ts is None:
+                continue
+            cur = pair.ea_last_heartbeat_utc
+            if cur is not None and cur.tzinfo is None:
+                cur = cur.replace(tzinfo=timezone.utc)
+            if cur is None or ts > cur:
+                pair.ea_last_heartbeat_utc = ts
+                updated += 1
+        if updated:
+            session.commit()
+        return updated
+
+    def ea_heartbeat_ok(self, symbol: str, timeout_sec: int = 120, now: Optional[datetime] = None) -> bool:
+        ts = (getattr(self, "ea_heartbeats", None) or {}).get(str(symbol or "").upper())
+        if ts is None:
+            return False
+        ref = now or datetime.now(timezone.utc)
+        return (ref - ts).total_seconds() <= max(30, int(timeout_sec or 120))
+
+    async def check_mt5(self) -> bool:
+        """Check MT5 terminal connection state strictly via mt5_actor."""
+        try:
+            from backend.app.mt5_bridge.mt5_actor import mt5_actor
+
+            def _check():
+                import MetaTrader5 as mt5
+                return mt5.terminal_info()
+
+            term_info = await mt5_actor.run_quote(_check)
             return term_info is not None and getattr(term_info, "connected", False)
         except Exception:
             return False
@@ -213,8 +356,22 @@ class WatchdogService:
                     with SessionLocal() as session:
                         self.replay_spool_into_db(session)
 
-                # 2. Check MT5
+                # 2. Check MT5 (via mt5_actor)
                 self.mt5_healthy = await self.check_mt5()
+
+                # 3. Write 5s Python->EA heartbeat file for EA dead-man backstop
+                self.write_python_heartbeat()
+
+                # 4. Read EA->Python chart heartbeats (persist at most every 30s)
+                self.read_ea_heartbeats()
+                _now = datetime.now(timezone.utc)
+                _last_sync = getattr(self, "_last_ea_db_sync", None)
+                if self.db_healthy and (_last_sync is None or (_now - _last_sync).total_seconds() >= 30):
+                    self._last_ea_db_sync = _now
+                    from backend.app.db.session import SessionLocal
+
+                    with SessionLocal() as session:
+                        self.sync_ea_heartbeats_to_db(session)
 
             except Exception as e:
                 logger.error(f"Error in watchdog heartbeat pulse: {e}")

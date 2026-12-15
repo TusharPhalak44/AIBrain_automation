@@ -2,7 +2,6 @@
 
 import os
 import re
-from pathlib import Path
 from typing import Optional
 from cryptography.fernet import Fernet
 from backend.app.core.config import BASE_DIR, settings

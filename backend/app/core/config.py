@@ -1,7 +1,6 @@
 
 """Application Configuration and Environment Settings."""
 
-import os
 from pathlib import Path
 
 from pydantic import Field
@@ -27,6 +26,18 @@ class Settings(BaseSettings):
     MASTER_ENCRYPTION_KEY: str = Field(
         default="", description="Fernet 32-byte urlsafe base64 key"
     )
+    API_AUTH_TOKEN: str = Field(
+        default="", description="Required Bearer token for /api/* and /ws/live authentication"
+    )
+    CORS_ORIGINS: str = Field(
+        default="http://localhost:3000,http://127.0.0.1:3000,http://localhost:3033,http://127.0.0.1:3033",
+        description="Comma-separated list of allowed CORS origins (never wildcard with credentials)",
+    )
+
+    @property
+    def cors_origins_list(self) -> list[str]:
+        origins = [o.strip() for o in (self.CORS_ORIGINS or "").split(",") if o.strip() and o.strip() != "*"]
+        return origins or ["http://localhost:3000", "http://127.0.0.1:3000", "http://localhost:3033", "http://127.0.0.1:3033"]
 
     # Server Settings
     APP_HOST: str = Field(default="127.0.0.1", description="FastAPI Host")
@@ -47,6 +58,16 @@ class Settings(BaseSettings):
         default=r"C:\Program Files\XM Global MT5\terminal64.exe",
         description="Default MT5 executable path",
     )
+    MT5_FILES_DIR: str = Field(
+        default="",
+        description="Shared MQL5/Files directory for Python<->EA heartbeat files (defaults to backend/app/data/mt5_files)",
+    )
+
+    @property
+    def mt5_files_path(self) -> Path:
+        p = Path(self.MT5_FILES_DIR) if (self.MT5_FILES_DIR or "").strip() else (DATA_DIR / "mt5_files")
+        p.mkdir(parents=True, exist_ok=True)
+        return p
 
     # Telegram Alerting Fallbacks
     TELEGRAM_BOT_TOKEN: str = Field(
@@ -55,10 +76,39 @@ class Settings(BaseSettings):
     TELEGRAM_CHAT_ID: str = Field(
         default="", description="Optional Telegram chat ID fallback"
     )
+    TELEGRAM_API_BASE_URL: str = Field(
+        default="https://api.telegram.org",
+        description="Telegram Bot API base URL (override for self-hosted Bot API server)",
+    )
+    TELEGRAM_PROXY_URL: str = Field(
+        default="",
+        description="Optional HTTP/HTTPS proxy URL for Telegram Bot API requests",
+    )
 
-    # Recovery Spool
+    # LLM Model Routing & Robustness
+    LLM_FAST_MODEL: str = Field(
+        default="gemini-3.5-flash-lite",
+        description="Fast low-latency model for trade autopsies, summaries, and lightweight reviews",
+    )
+    LLM_REASONING_MODEL: str = Field(
+        default="gemini-3.6-flash",
+        description="Reasoning model for AI Strategy Lab strategy generation and next-test selection",
+    )
+    LLM_REQUEST_TIMEOUT_SEC: float = Field(
+        default=60.0,
+        description="Hard timeout in seconds per LLM API call before backing off",
+    )
+
+    # Recovery Spool & Off-VPS Backup Replication
     MYSQL_SPOOL_PATH: Path = Field(
         default_factory=lambda: DATA_DIR / "mysql_recovery_spool.jsonl"
+    )
+    BACKUP_OFFSITE_TARGET: str = Field(
+        default="",
+        description=(
+            "Off-VPS backup replication target: 'rclone:<remote>:<bucket/path>' (Backblaze B2 / R2 / S3 / GDrive), "
+            "'s3://<bucket>/<prefix>', or UNC/external synced directory path (e.g. \\\\NAS\\AIBrainBackups)."
+        ),
     )
 
     model_config = SettingsConfigDict(
