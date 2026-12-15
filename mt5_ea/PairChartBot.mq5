@@ -12,27 +12,40 @@
 #include <Trade\SymbolInfo.mqh>
 #include <Trade\PositionInfo.mqh>
 
+//--- Management Mode Enum (Phase 0.6: Python position_manager owns BE/partials/trailing)
+enum ENUM_MANAGEMENT_MODE
+{
+   PROTECT_ONLY = 0, // Enforce Zero-Naked SL + Daily DD Breaker only (Python manages BE/partials/trailing)
+   FULL         = 1  // Legacy full EA management (BE + 50% partial at 1.5R + ATR trailing)
+};
+
 //--- Input Parameters
 input group "=== Strategy Identification ==="
+input ENUM_MANAGEMENT_MODE InpManagementMode = PROTECT_ONLY; // Management Mode (Default: PROTECT_ONLY)
 input ulong    InpMagicScalp         = 1001;    // Scalp Magic Number
 input ulong    InpMagicSwing         = 2001;    // Swing Magic Number
 
-input group "=== Risk & Target Management ==="
-input double   InpPartialCloseR      = 1.5;     // Partial Profit Target (in R-Multiples)
-input double   InpScalpTrailATRMult  = 1.2;     // Scalp ATR Trailing Multiplier (M5)
-input double   InpSwingTrailATRMult  = 1.8;     // Swing ATR Trailing Multiplier (H1)
-input double   InpDailyDDLimitPct    = 2.5;     // Hard Daily Drawdown Limit (%)
-input bool     InpEnableHeartbeat    = true;    // Write JSON Heartbeat to MQL5/Files
+input group "=== Risk & Target Management (V5 Section 7 Backstop) ==="
+input double   InpPartialCloseR          = 1.5;     // Partial Profit Target (in R-Multiples)
+input double   InpScalpTrailATRMult      = 1.2;     // Scalp ATR Trailing Multiplier (M5)
+input double   InpSwingTrailATRMult      = 1.8;     // Swing ATR Trailing Multiplier (H1)
+input double   InpDailyDDLimitPct        = 2.0;     // Configured Daily DD Limit (%) matching RiskGovernor
+input double   InpBackstopExtraPct       = 1.0;     // Independent EA Backstop Margin (+1% above daily DD)
+input int      InpHeartbeatTimeoutSec    = 120;     // Python Heartbeat Loss Timeout (seconds)
+input string   InpPythonHeartbeatFile    = "python_heartbeat.json"; // Python->EA Heartbeat File in MQL5/Files
+input bool     InpEnableHeartbeat        = true;    // Write JSON Heartbeat to MQL5/Files
 
 //--- Global Objects
 CTrade         g_trade;
 CSymbolInfo    g_sym;
 CPositionInfo  g_pos;
 
-int            g_hAtrM5              = INVALID_HANDLE;
-int            g_hAtrH1              = INVALID_HANDLE;
-datetime       g_lastMidnight        = 0;
-double         g_dailyBaselineEquity = 0.0;
+int            g_hAtrM5                  = INVALID_HANDLE;
+int            g_hAtrH1                  = INVALID_HANDLE;
+datetime       g_lastMidnight            = 0;
+double         g_dailyBaselineEquity     = 0.0;
+bool           g_pythonHeartbeatLost     = false;
+datetime       g_lastPythonHeartbeatUtc  = 0;
 
 //+------------------------------------------------------------------+
 //| Expert initialization function                                   |
@@ -61,8 +74,8 @@ int OnInit()
    UpdateDailyBaseline();
    WriteChartHeartbeat();
 
-   PrintFormat("[INIT] PairChartBot attached to %s | Scalp Magic: %d | Swing Magic: %d",
-               _Symbol, InpMagicScalp, InpMagicSwing);
+   PrintFormat("[INIT] PairChartBot attached to %s | Mode: %s | Scalp Magic: %d | Swing Magic: %d",
+               _Symbol, (InpManagementMode == PROTECT_ONLY ? "PROTECT_ONLY" : "FULL"), InpMagicScalp, InpMagicSwing);
    return INIT_SUCCEEDED;
 }
 
@@ -83,6 +96,7 @@ void OnDeinit(const int reason)
 void OnTimer()
 {
    UpdateDailyBaseline();
+   CheckPythonHeartbeat();
    if(InpEnableHeartbeat)
    {
       WriteChartHeartbeat();
@@ -115,14 +129,26 @@ void OnTick()
       ulong magic = g_pos.Magic();
       if(magic != InpMagicScalp && magic != InpMagicSwing) continue;
 
-      // 3. Zero-Naked-Trade Enforcement
+      // 3. Zero-Naked-Trade Enforcement (Always active in both PROTECT_ONLY and FULL)
       EnforceZeroNakedTrade(ticket, magic);
+      if(!g_pos.SelectByTicket(ticket)) continue;
 
-      // 4. Volume-Tier Partial Close & Break-Even Engine
-      ManageProfitTargetAndBreakEven(ticket, magic);
+      // 4 & 5. Partial Close, Break-Even & Trailing in legacy FULL mode OR emergency Python-heartbeat-loss mode.
+      // In PROTECT_ONLY (default), Python position_manager.py is the single owner while Python heartbeat is alive.
+      if(InpManagementMode == FULL)
+      {
+         ManageProfitTargetAndBreakEven(ticket, magic);
+         if(!g_pos.SelectByTicket(ticket)) continue;
 
-      // 5. Dynamic Trailing Stop Engine
-      ManageTrailingStop(ticket, magic);
+         ManageTrailingStop(ticket, magic);
+      }
+      else if(g_pythonHeartbeatLost)
+      {
+         ManageProfitTargetAndBreakEven(ticket, magic);
+         if(!g_pos.SelectByTicket(ticket)) continue;
+
+         ManageTrailingStop(ticket, magic);
+      }
    }
 }
 
@@ -166,12 +192,18 @@ void ManageProfitTargetAndBreakEven(ulong ticket, ulong magic)
    double sl = g_pos.StopLoss();
    if(sl <= 0.0) return;
 
-   double initialRisk = MathAbs(openPrice - sl);
+   // Persist initial risk per ticket so moving SL to BE never shrinks R denominator
+   string riskVar = StringFormat("AIBRAIN_RISK_%I64u", ticket);
+   string tp1Var  = StringFormat("AIBRAIN_TP1_%I64u", ticket);
+   double initialRisk = GlobalVariableCheck(riskVar) ? GlobalVariableGet(riskVar) : MathAbs(openPrice - sl);
+   if(!GlobalVariableCheck(riskVar) && initialRisk > 0.0)
+      GlobalVariableSet(riskVar, initialRisk);
    if(initialRisk <= 0.0) return;
 
    ENUM_POSITION_TYPE pType = g_pos.PositionType();
    double currentPrice = (pType == POSITION_TYPE_BUY) ? g_sym.Bid() : g_sym.Ask();
    double gain = (pType == POSITION_TYPE_BUY) ? (currentPrice - openPrice) : (openPrice - currentPrice);
+   double minStopDist = g_sym.StopsLevel() * g_sym.Point();
 
    // Check if target +1.5R reached
    if(gain >= InpPartialCloseR * initialRisk)
@@ -179,6 +211,7 @@ void ManageProfitTargetAndBreakEven(ulong ticket, ulong magic)
       double volume = g_pos.Volume();
       double volStep = g_sym.LotsStep();
       double volMin = g_sym.LotsMin();
+      double splitThreshold = 2.0 * MathMax(volMin, volStep);
       string comment = g_pos.Comment();
 
       // Ensure BE Buffer (spread + small buffer)
@@ -186,38 +219,40 @@ void ManageProfitTargetAndBreakEven(ulong ticket, ulong magic)
       double bePrice = (pType == POSITION_TYPE_BUY) ? (openPrice + spreadBuffer) : (openPrice - spreadBuffer);
       bePrice = NormalizeDouble(bePrice, g_sym.Digits());
 
-      // If volume is too small to split (< 2 * step, e.g. 0.01 lot)
-      if(volume < 2.0 * volStep)
+      bool beValid = (pType == POSITION_TYPE_BUY)
+         ? (sl < bePrice && (g_sym.Bid() - bePrice) >= minStopDist)
+         : ((sl > bePrice || sl == 0.0) && (bePrice - g_sym.Ask()) >= minStopDist);
+
+      // If volume is too small to split (< 2 * max(min, step), e.g. 0.01 lot)
+      if(volume < splitThreshold)
       {
-         // Skip partial close, directly secure Break-Even
-         if(pType == POSITION_TYPE_BUY && sl < bePrice)
+         if(beValid)
          {
             g_trade.SetExpertMagicNumber(magic);
-            g_trade.PositionModify(ticket, bePrice, g_pos.TakeProfit());
-            PrintFormat("[BE LOCK] Micro-lot #%d moved to BE (%s)", ticket, DoubleToString(bePrice, g_sym.Digits()));
-         }
-         else if(pType == POSITION_TYPE_SELL && (sl > bePrice || sl == 0.0))
-         {
-            g_trade.SetExpertMagicNumber(magic);
-            g_trade.PositionModify(ticket, bePrice, g_pos.TakeProfit());
-            PrintFormat("[BE LOCK] Micro-lot #%d moved to BE (%s)", ticket, DoubleToString(bePrice, g_sym.Digits()));
+            if(g_trade.PositionModify(ticket, bePrice, g_pos.TakeProfit()))
+            {
+               GlobalVariableSet(tp1Var, 1.0);
+               PrintFormat("[BE LOCK] Micro-lot #%I64u moved to BE (%s)", ticket, DoubleToString(bePrice, g_sym.Digits()));
+            }
          }
       }
       else
       {
-         // Split volume >= 2 * step
-         // Check if already closed partial (identified via comment or volume)
-         if(StringFind(comment, "[TP1]") < 0)
+         // Split volume >= 2 * max(min, step) strictly ONCE per ticket
+         if(!GlobalVariableCheck(tp1Var) && StringFind(comment, "[TP1]") < 0)
          {
-            double halfLot = MathFloor((volume * 0.5) / volStep) * volStep;
-            if(halfLot >= volMin)
+            double halfLot = NormalizeDouble(MathFloor((volume * 0.5) / volStep) * volStep, 2);
+            double remainLot = NormalizeDouble(volume - halfLot, 2);
+            if(halfLot >= volMin && remainLot >= volMin)
             {
                g_trade.SetExpertMagicNumber(magic);
                if(g_trade.PositionClosePartial(ticket, halfLot))
                {
-                  PrintFormat("[PARTIAL TP1] Closed %s lots on #%d at +1.5R", DoubleToString(halfLot, 2), ticket);
-                  // Secure Break-Even on remaining runner
-                  g_trade.PositionModify(ticket, bePrice, g_pos.TakeProfit());
+                  GlobalVariableSet(tp1Var, 1.0);
+                  PrintFormat("[PARTIAL TP1] Closed %s lots on #%I64u at +1.5R", DoubleToString(halfLot, 2), ticket);
+                  // Secure Break-Even on remaining runner without moving SL backward
+                  if(g_pos.SelectByTicket(ticket) && beValid)
+                     g_trade.PositionModify(ticket, bePrice, g_pos.TakeProfit());
                }
             }
          }
@@ -244,12 +279,13 @@ void ManageTrailingStop(ulong ticket, ulong magic)
    if(atr <= 0.0) return;
 
    double trailDist = mult * atr;
+   double minStopDist = g_sym.StopsLevel() * g_sym.Point();
    double newSL = 0.0;
 
    if(pType == POSITION_TYPE_BUY)
    {
       newSL = NormalizeDouble(g_sym.Bid() - trailDist, g_sym.Digits());
-      if(newSL > currentSL && newSL > openPrice)
+      if(newSL > currentSL && newSL > openPrice && (g_sym.Bid() - newSL) >= minStopDist)
       {
          g_trade.SetExpertMagicNumber(magic);
          g_trade.PositionModify(ticket, newSL, g_pos.TakeProfit());
@@ -258,7 +294,7 @@ void ManageTrailingStop(ulong ticket, ulong magic)
    else
    {
       newSL = NormalizeDouble(g_sym.Ask() + trailDist, g_sym.Digits());
-      if((newSL < currentSL || currentSL == 0.0) && newSL < openPrice)
+      if((newSL < currentSL || currentSL == 0.0) && newSL < openPrice && (newSL - g_sym.Ask()) >= minStopDist)
       {
          g_trade.SetExpertMagicNumber(magic);
          g_trade.PositionModify(ticket, newSL, g_pos.TakeProfit());
@@ -267,7 +303,10 @@ void ManageTrailingStop(ulong ticket, ulong magic)
 }
 
 //+------------------------------------------------------------------+
-//| Check and enforce 2.5% Daily Drawdown Lock                       |
+//| Check and enforce independent EA Backstop Daily DD Lock          |
+//| Backstop threshold = InpDailyDDLimitPct + InpBackstopExtraPct    |
+//| (default 2.0% + 1.0% = 3.0%) so Python RiskGovernor acts first   |
+//| while the EA independently flattens if Python dies.              |
 //+------------------------------------------------------------------+
 bool CheckDailyDrawdownBreaker()
 {
@@ -275,11 +314,12 @@ bool CheckDailyDrawdownBreaker()
 
    double currentEquity = AccountInfoDouble(ACCOUNT_EQUITY);
    double ddPct = ((g_dailyBaselineEquity - currentEquity) / g_dailyBaselineEquity) * 100.0;
+   double backstopLimit = InpDailyDDLimitPct + InpBackstopExtraPct;
 
-   if(ddPct >= InpDailyDDLimitPct)
+   if(ddPct >= backstopLimit)
    {
-      PrintFormat("[CIRCUIT BREAKER] Daily DD Limit Reached on %s: %.2f%% >= %.2f%%! Flattening intraday trades.",
-                  _Symbol, ddPct, InpDailyDDLimitPct);
+      PrintFormat("[EA BACKSTOP] Daily DD Backstop Reached on %s: %.2f%% >= %.2f%% (%.2f%% + %.2f%%)! Flattening trades.",
+                  _Symbol, ddPct, backstopLimit, InpDailyDDLimitPct, InpBackstopExtraPct);
 
       for(int i = PositionsTotal() - 1; i >= 0; i--)
       {
@@ -297,6 +337,51 @@ bool CheckDailyDrawdownBreaker()
       return true;
    }
    return false;
+}
+
+//+------------------------------------------------------------------+
+//| Monitor 5-second Python->EA heartbeat file (emergency tighten)   |
+//+------------------------------------------------------------------+
+void CheckPythonHeartbeat()
+{
+   if(StringLen(InpPythonHeartbeatFile) == 0) return;
+
+   int hFile = FileOpen(InpPythonHeartbeatFile, FILE_READ|FILE_TXT|FILE_ANSI);
+   if(hFile != INVALID_HANDLE)
+   {
+      string content = FileReadString(hFile);
+      FileClose(hFile);
+      int pos = StringFind(content, "\"epoch_utc\":");
+      if(pos >= 0)
+      {
+         string tail = StringSubstr(content, pos + 12);
+         long hbEpoch = StringToInteger(tail);
+         if(hbEpoch > 0)
+         {
+            g_lastPythonHeartbeatUtc = (datetime)hbEpoch;
+         }
+      }
+   }
+
+   if(g_lastPythonHeartbeatUtc <= 0)
+   {
+      // Do not trip before first heartbeat is observed in this session
+      return;
+   }
+
+   long ageSec = (long)(TimeGMT() - g_lastPythonHeartbeatUtc);
+   bool lostNow = (ageSec > InpHeartbeatTimeoutSec);
+   if(lostNow && !g_pythonHeartbeatLost)
+   {
+      g_pythonHeartbeatLost = true;
+      PrintFormat("[EMERGENCY] Python heartbeat lost for %I64ds (>%ds)! EA tightening to emergency trailing mode.",
+                  ageSec, InpHeartbeatTimeoutSec);
+   }
+   else if(!lostNow && g_pythonHeartbeatLost)
+   {
+      g_pythonHeartbeatLost = false;
+      PrintFormat("[RECOVERED] Python heartbeat restored (age %I64ds). Returning to PROTECT_ONLY mode.", ageSec);
+   }
 }
 
 //+------------------------------------------------------------------+

@@ -44,24 +44,25 @@ if exist "%MT5_PATH%" (
 
 :: 4. Start FastAPI Backend (:8000)
 echo [*] Starting FastAPI Backend on http://127.0.0.1:8000...
-start "XM Trading Portal - Backend (:8000)" cmd /k ".venv\Scripts\python.exe -m uvicorn backend.app.api.server:app --host 127.0.0.1 --port 8000 --reload"
+REM NOTE: no --reload on purpose - an auto-restart mid-trade would drop live position management.
+start "XM Trading Portal - Backend (:8000)" cmd /k ".venv\Scripts\python.exe -m uvicorn backend.app.api.server:app --host 127.0.0.1 --port 8000"
 
 timeout /t 2 /nobreak >nul
 
-:: 5. Start Vite Frontend (:3000)
-echo [*] Starting Vite React Terminal on http://127.0.0.1:3000...
-start "XM Trading Portal - Frontend (:3000)" cmd /k "npm --prefix frontend run dev -- --host 127.0.0.1 --port 3000"
+:: 5. Start Vite Frontend (:3033)
+echo [*] Starting Vite React Terminal on http://127.0.0.1:3033...
+start "XM Trading Portal - Frontend (:3033)" cmd /k "npm --prefix frontend run dev -- --host 127.0.0.1 --port 3033"
 
 timeout /t 3 /nobreak >nul
 
 :: 6. Launch Browser
 echo [*] Opening Institutional Terminal in browser...
-start http://localhost:3000
+start http://localhost:3033
 
 echo.
 echo ===============================================================================
 echo [SUCCESS] XM Global MT5 V2 Portal is now running 24/7!
-echo   - Web Terminal:   http://localhost:3000
+echo   - Web Terminal:   http://localhost:3033
 echo   - Backend API:    http://localhost:8000
 echo   - API Docs:       http://localhost:8000/docs
 echo   - WebSocket:      ws://localhost:8000/ws/live

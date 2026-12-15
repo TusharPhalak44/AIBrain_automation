@@ -1,4 +1,4 @@
-cd E:\AIBrain
+cd D:\AIBrain
 
 # Activate Python Virtual Environment
 .\.venv\Scripts\Activate.ps1

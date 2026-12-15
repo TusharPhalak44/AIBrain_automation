@@ -1,0 +1,39 @@
+# AIBrain V5 — HTTPS-Only Reverse Proxy Configuration (Caddy for Windows VPS)
+# Replace trading.example.com with your real domain pointing to this Windows VPS.
+# Caddy automatically provisions & renews Let's Encrypt TLS certificates and redirects HTTP -> HTTPS.
+
+{
+    email ops@example.com
+}
+
+trading.example.com {
+    # Enforce modern TLS only
+    tls {
+        protocols tls1.2 tls1.3
+    }
+
+    # Strict browser security headers
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "strict-origin-when-cross-origin"
+        -Server
+    }
+
+    # Proxy authenticated FastAPI backend & WebSocket strictly to loopback (never expose :8000 publicly)
+    handle /api/* {
+        reverse_proxy 127.0.0.1:8000
+    }
+
+    handle /ws/* {
+        reverse_proxy 127.0.0.1:8000
+    }
+
+    # Serve built React production bundle (run `npm run build` in frontend/)
+    handle {
+        root * C:\AIBrain\frontend\dist
+        try_files {path} /index.html
+        file_server
+    }
+}
