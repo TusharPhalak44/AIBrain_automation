@@ -4,16 +4,10 @@ from decimal import Decimal
 from typing import Any, Dict, List, Optional
 from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from backend.app.core.clock_sync import to_ist_str, now_utc
-from backend.app.core.instruments import (
-    INSTRUMENT_UNIVERSE,
-    ALL_SYMBOLS,
-    resolve_mt5_symbol,
-    is_symbol_trading_open,
-    get_symbol_spec,
-)
+from backend.app.core.instruments import INSTRUMENT_UNIVERSE, ALL_SYMBOLS, resolve_mt5_symbol, is_symbol_trading_open
 from backend.app.core.symbol_utils import resolve_broker_symbol
 from backend.app.db.models import TradingPairBot, AppSettings
 from backend.app.db.session import get_db

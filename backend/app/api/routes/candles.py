@@ -1,7 +1,7 @@
 """Live Candlestick Feed & Institutional Price-Action Overlays Endpoint."""
 
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 import pandas as pd
@@ -21,7 +21,7 @@ router = APIRouter(prefix="/candles", tags=["Candles & Chart Feeds"])
 @router.get("/{symbol}")
 async def get_candles_and_overlays(
     symbol: str,
-    timeframe: str = Query("M15", description="Candle timeframe: M1, M5, M15, H1, H4, D1"),
+    timeframe: str = Query("M15", description="Candle timeframe: M1, M5, M15, H1, H2, H4, D1"),
     count: int = Query(250, ge=10, le=1000, description="Number of bars to fetch"),
     db: Session = Depends(get_db),
 ):

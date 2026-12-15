@@ -19,21 +19,22 @@ class ShareTelegramSchema(BaseModel):
 def export_report(
     format: str = Query("PDF", description="PDF, EXCEL, or CSV"),
     account_type: Optional[str] = None,
+    scope: str = Query("current", description="current (active epoch) or all_time"),
 ):
     """Download trade performance tear-sheet in PDF, Excel, or CSV format."""
     fmt = format.upper()
     timestamp = datetime.now().strftime("%Y%m%d_%H%M")
 
     if fmt == "PDF":
-        data = report_exporter.generate_pdf_report(account_type)
+        data = report_exporter.generate_pdf_report(account_type, scope=scope)
         media_type = "application/pdf"
         filename = f"Performance_Report_{timestamp}.pdf"
     elif fmt in ("EXCEL", "XLSX"):
-        data = report_exporter.generate_excel_report(account_type)
+        data = report_exporter.generate_excel_report(account_type, scope=scope)
         media_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         filename = f"Performance_Report_{timestamp}.xlsx"
     elif fmt == "CSV":
-        data = report_exporter.generate_csv_report(account_type)
+        data = report_exporter.generate_csv_report(account_type, scope=scope)
         media_type = "text/csv"
         filename = f"Performance_Report_{timestamp}.csv"
     else:

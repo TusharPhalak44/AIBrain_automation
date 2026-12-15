@@ -1,6 +1,5 @@
 """Gemini API Token & Cost Accounting Engine."""
 
-from datetime import datetime, timezone
 from decimal import Decimal
 import logging
 from typing import Any, Dict, Optional, Tuple
@@ -142,9 +141,8 @@ def record_gemini_usage(
         cost_to_record = Decimal("0.000000") if is_free_tier else actual_cost
 
         utc_now = now_utc()
-        ist_str = to_ist_str(utc_now)
         # Format IST date as YYYY-MM-DD
-        ist_date = ist_str.split(" ")[0] if " " in ist_str else utc_now.strftime("%Y-%m-%d")
+        ist_date = to_ist_str(utc_now, fmt="%Y-%m-%d")
 
         ledger_entry = GeminiUsageLedger(
             created_at_utc=utc_now,
@@ -178,4 +176,62 @@ def record_gemini_usage(
     finally:
         if close_db:
             db.close()
+
+
+def get_daily_llm_usage(
+    db: Optional[Session] = None,
+    now_dt: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Aggregate today's (UTC) Gemini token & USD cost usage across all models & purposes."""
+    from datetime import timezone
+    from backend.app.core.config import settings
+
+    close_db = False
+    if db is None:
+        db = SessionLocal()
+        close_db = True
+    try:
+        ref = now_dt or now_utc()
+        if getattr(ref, "tzinfo", None) is None:
+            ref = ref.replace(tzinfo=timezone.utc)
+        day_start = ref.replace(hour=0, minute=0, second=0, microsecond=0)
+        rows = (
+            db.query(GeminiUsageLedger)
+            .filter(GeminiUsageLedger.created_at_utc >= day_start)
+            .all()
+        )
+        total_calls = len(rows)
+        prompt_t = sum(int(r.prompt_tokens or 0) for r in rows)
+        output_t = sum(int(r.output_tokens or 0) for r in rows)
+        total_t = sum(int(r.total_tokens or 0) for r in rows)
+        total_cost = sum(float(r.estimated_cost_usd or 0.0) for r in rows)
+
+        by_model: Dict[str, Dict[str, Any]] = {}
+        for r in rows:
+            m = str(r.model_id or "unknown")
+            ent = by_model.setdefault(
+                m,
+                {"calls": 0, "prompt_tokens": 0, "output_tokens": 0, "total_tokens": 0, "estimated_cost_usd": 0.0},
+            )
+            ent["calls"] += 1
+            ent["prompt_tokens"] += int(r.prompt_tokens or 0)
+            ent["output_tokens"] += int(r.output_tokens or 0)
+            ent["total_tokens"] += int(r.total_tokens or 0)
+            ent["estimated_cost_usd"] = round(ent["estimated_cost_usd"] + float(r.estimated_cost_usd or 0.0), 6)
+
+        return {
+            "date_utc": day_start.strftime("%Y-%m-%d"),
+            "calls": total_calls,
+            "prompt_tokens": prompt_t,
+            "output_tokens": output_t,
+            "total_tokens": total_t,
+            "estimated_cost_usd": round(total_cost, 6),
+            "by_model": by_model,
+            "llm_fast_model": settings.LLM_FAST_MODEL,
+            "llm_reasoning_model": settings.LLM_REASONING_MODEL,
+        }
+    finally:
+        if close_db:
+            db.close()
+
 

@@ -7,7 +7,7 @@ and active LearnedPairRule conditions. Persists reports to MySQL and broadcasts
 over live WebSocket.
 """
 
-from datetime import datetime, timezone, timedelta
+from datetime import timedelta
 from decimal import Decimal
 import json
 import logging
@@ -25,12 +25,13 @@ from backend.app.db.models import (
     AppSettings,
     GeminiAnalysisReport,
     LearnedPairRule,
+    TradeLedger,
     TradingPairBot,
 )
 from backend.app.ai_brain.market_packet import MarketPacket, market_packet_compiler
 from backend.app.ai_brain.usage_tracker import record_gemini_usage
 from backend.app.ai_brain.cache_manager import cache_manager
-from backend.app.ai_brain.instruments import INSTRUMENT_UNIVERSE
+from backend.app.ai_brain.instruments import INSTRUMENT_UNIVERSE, get_symbol_spec
 from backend.app.api.websocket import manager
 
 logger = logging.getLogger(__name__)
@@ -91,6 +92,33 @@ class GateAudit(BaseModel):
     gate_5_rr_geometry: str = Field(default="PASS", description="Gate 5 status and reason")
 
 
+GATE_AUDIT_ORDER = (
+    "gate_1_regime_session",
+    "gate_2_mtf_structure",
+    "gate_3_candle_orderflow",
+    "gate_4_friction_correlation",
+    "gate_5_rr_geometry",
+)
+
+
+def extract_wait_gate(gate_audit: Any) -> Tuple[Optional[str], Optional[str]]:
+    """Return (GATE_KEY, reason) for the first 5-gate audit entry that did not PASS.
+
+    Returns ("ALL_PASS", None) when every gate passed (the model still chose WAIT) and
+    ("NO_AUDIT", None) when the model returned no gate audit at all.
+    """
+    if gate_audit is None:
+        return "NO_AUDIT", None
+    data = gate_audit.model_dump() if hasattr(gate_audit, "model_dump") else dict(gate_audit or {})
+    if not any(str(data.get(k) or "").strip() for k in GATE_AUDIT_ORDER):
+        return "NO_AUDIT", None
+    for key in GATE_AUDIT_ORDER:
+        val = str(data.get(key) or "").strip()
+        if val and not val.upper().startswith("PASS"):
+            return key.upper(), val[:1000]
+    return "ALL_PASS", None
+
+
 class RadarSetup(BaseModel):
     """Pre-trigger radar monitoring specification."""
     is_active: bool = Field(default=False, description="Whether radar setup is active")
@@ -98,6 +126,14 @@ class RadarSetup(BaseModel):
     invalidation_price: Optional[float] = Field(default=None, description="Invalidation level")
     trigger_condition: Optional[str] = Field(default=None, description="Required candlestick trigger condition")
     expires_in_minutes: Optional[int] = Field(default=None, description="TTL in minutes")
+
+
+class AlternativeHorizonPlan(BaseModel):
+    """Compact comparison plan for the alternative horizon (SCALP vs SWING)."""
+    style: str = Field(default="SCALP", description="SCALP or SWING")
+    tp1: Optional[float] = Field(default=None, description="Alternative horizon TP1 price")
+    net_rr: Optional[float] = Field(default=None, description="Alternative horizon net R:R")
+    viability: str = Field(default="LOW", description="HIGH or LOW")
 
 
 class GeminiSupervisoryOutput(BaseModel):
@@ -138,10 +174,33 @@ class GeminiSupervisoryOutput(BaseModel):
     net_rr_ratio: Optional[float] = Field(default=None, description="Calculated R:R ratio to TP2")
     blocking_rule_code: Optional[str] = Field(default=None, description="Exact rule_code if blocked by Learned Vault")
     mtf_confluence_summary: Optional[str] = Field(default=None, description="Multi-timeframe confluence breakdown")
+    primary_invalidation_risk: str = Field(
+        default="",
+        description="Concise string identifying the nearest opposing liquidity wall or macro event"
+    )
+    recommended_hold_hours: int = Field(
+        default=2,
+        ge=1,
+        le=72,
+        description="Recommended hold duration in hours (1-4 for SCALP, 6-24 for SWING)"
+    )
+    alternative_horizon_plan: Optional[AlternativeHorizonPlan] = Field(
+        default=None,
+        description="Compact comparison object for the alternative horizon (SCALP vs SWING)"
+    )
     radar_setup: Optional[RadarSetup] = Field(
         default_factory=RadarSetup,
         description="Pre-trigger radar setup monitoring spec"
     )
+    # Phase 1.3 Two-Stage Plan Fields (Stage A Plan -> Stage B Deterministic M1 Trigger)
+    plan_zone_low: Optional[float] = Field(default=None, description="Lower bound of M15/M1 entry trigger zone")
+    plan_zone_high: Optional[float] = Field(default=None, description="Upper bound of M15/M1 entry trigger zone")
+    plan_invalidation: Optional[float] = Field(default=None, description="Price invalidating the armed TradePlan")
+    required_m1_trigger_type: str = Field(
+        default="M1_SWEEP_DISPLACEMENT",
+        description="Required deterministic M1 trigger: M1_SWEEP_DISPLACEMENT, M1_CHOCH, or M1_ANY",
+    )
+    plan_ttl_minutes: int = Field(default=90, ge=5, le=720, description="TTL in minutes for the armed TradePlan")
 
     # Backward compatibility fields
     recommended_mode: str = Field(default="NONE", description="Legacy alias: SCALP, SWING, BOTH, or NONE")
@@ -197,12 +256,13 @@ Default to "WAIT" whenever market structure, candlestick anatomy, session liquid
 SECTION 1: LIVE TELEMETRY & PORTFOLIO PAYLOAD
 ================================================================================
 - Instrument & Digits: {symbol} ({asset_class} | Digits: {digits} | Pip/Tick Size: {pip_size})
-- Strategy Mode: {trade_style} (HTF Bias/Planning: {planning_tf} | LTF Trigger/Execution: {execution_tf})
+- Multi-Timeframe Profile: HTF Bias Consensus = H4/H2/H1 ({htf_bias_consensus}) | Structure & Targets = M15 | Trigger = M1
+- Strategy Mode: {trade_style} (Planning: {planning_tf} | Structure/Targets: M15 | Entry Trigger: {execution_tf})
 - Current UTC Time & Active Session: {utc_timestamp} ({active_session})
 - Rollover / Swap Window: {rollover_blackout_status} (Daily NY Rollover 21:50 - 23:10 UTC / Broker Midnight swap window)
 - Live MT5 Microstructure: Bid: {bid} | Ask: {ask} | Spread: {current_spread_points} pts ({spread_pct_of_sl}% of proposed SL)
 - Volatility Baseline: {planning_tf} ATR(14): {htf_atr} | {execution_tf} ATR(14): {ltf_atr} | ADR(14) Used Today: {adr_used_pct}%
-- Dealing Range Location ({planning_tf}): {dealing_range_pct}% (50% Equilibrium Rule: Forbid BUY > 75%, Forbid SELL < 25%)
+- Dealing Range Location ({planning_tf}): {dealing_range_pct}% (50% Equilibrium Rule: Forbid BUY > 75%, Forbid SELL < 25%; 25%-75% is tradeable in both directions)
 - Key Liquidity Levels: {key_liquidity_levels}
 - Execution TF Candlestick Anatomy: {last_3_candles_anatomy}
 - Upcoming Tier-1 Macro News (Next 60m): {upcoming_high_impact_news}
@@ -241,6 +301,7 @@ GATE 2: MULTI-TIMEFRAME CHART STRUCTURE & LIQUIDITY MAPPING
    - Enforce the **50% Equilibrium Rule**:
      * In a Bullish trend, optimal buys occur in DISCOUNT (lower 50% of the dealing range, ideally 61.8%-78.6% OTE / HTF Order Block / Fair Value Gap). Never buy the top 20% of an un-retraced range.
      * In a Bearish trend, optimal sells occur in PREMIUM (upper 50% of the dealing range). Never short the bottom 20% of an un-retraced drop.
+     * The HARD location limits are only: no BUY above 75% and no SELL below 25% of the range. Between 25% and 75% a trend-aligned entry with Gate 3 confirmation PASSES Gate 2; premium/discount inside that band is a confidence adjustment, not a failure.
 2. Resting Liquidity Identification (The "Fuel"):
    - Map External & Internal Liquidity Pools: Previous Day High/Low (PDH/PDL), Asian Session High/Low, Equal Highs/Equal Lows (EQH/EQL), and unfilled Fair Value Gaps (FVG).
    - Ask: "Who is trapped right now, and where is the opposing Draw on Liquidity (DOL)?" If there is no clear target liquidity pool ahead, reject (`WAIT`).
@@ -263,8 +324,9 @@ Never trade a candlestick name blindly; verify **Location + Anatomy + Volume**:
 ---
 GATE 4: MICROSTRUCTURE FRICTION, CORRELATION & ORDER ROUTING
 1. Spread-to-Stop-Loss Tax Check:
-   - For `SCALP`: Reject (`WAIT`) if `spread_pct_of_sl > 15%` (or > 12% on EURUSD#/USDJPY#).
-   - For `SWING`: Reject (`WAIT`) if `spread_pct_of_sl > 6%`, and verify multi-day swap does not severely erode net expectancy.
+   - `spread_pct_of_sl` above is computed for you from the live bid/ask and the pre-computed `candidate_sl`; do NOT recompute it from points or pips.
+   - Cap for {symbol} {trade_style}: Reject (`WAIT`) only if `spread_pct_of_sl > {max_spread_pct_of_sl}%` (per-pair caps for this broker: SCALP {scalp_spread_cap_pct}% / SWING {swing_spread_cap_pct}%). These caps are the same numbers the deterministic gate enforces; never apply a stricter spread cap of your own.
+   - For `SWING`, also verify multi-day swap does not severely erode net expectancy.
 2. Cross-Pair Currency Concentration Guardrail:
    - Decompose currency exposure across `open_positions_summary` (e.g., Long EURUSD# + Long GBPUSD# + Short USDCAD# = 3x Short USD exposure; Long USDJPY# + Long GBPJPY# = 2x Short JPY exposure).
    - Hard Cap: Maximum **2 correlated directional positions** sharing the same base or quote currency driver simultaneously. If cap is reached, output `WAIT`.
@@ -279,11 +341,16 @@ GATE 5: ASYMMETRIC GEOMETRY, STOP INVALIDATION & TRADE MANAGEMENT
    - SELL Stop Loss = Highest wick of the liquidity sweep / Order Block PLUS volatility buffer (`0.20x {execution_tf} ATR` + current spread).
    - Never place stops at arbitrary fixed pip counts or directly on round psychological numbers (`00` / `50` levels).
 2. Minimum Net R:R Thresholds (After Spread Deduction):
-   - `SCALP`: Minimum `>= 1.8R` to opposing internal session liquidity (`TP1` at `1.2R-1.5R`, `TP2` at `>= 2.0R`).
-   - `SWING`: Minimum `>= 2.5R` to HTF Draw on Liquidity (`TP1` at `1.5R-2.0R`, `TP2` at `>= 3.0R`).
+   - `SCALP`: TP1 (70% bank) >= 1.15R, TP2 (30% runner) >= 1.80R, Blended (0.70*TP1 + 0.30*TP2) >= 1.50R.
+   - `SWING`: TP1 (70% bank) >= 1.30R, TP2 (30% runner) >= 2.00R, Blended (0.70*TP1 + 0.30*TP2) >= 1.65R.
    - If opposing HTF resistance/support blocks price before reaching minimum R:R, reject (`WAIT`).
-3. Dynamic Protection Plan:
-   - Define `breakeven_trigger_price` (price where position moves SL to Entry + Spread, typically upon hitting `+1.0R` or clearing the first opposing swing structure).
+3. Constrained Choice Architecture (ZERO INVENTED PRICES — M15 SWING TARGETS ONLY):
+   - Pre-computed M15 Structural Candidates: `candidate_sl={candidate_sl}`, `candidate_tp1_m15={candidate_tp1_nearest_h1}`, `candidate_tp2_m15={candidate_tp2_nearest_h4}` (ADR-14 used: {adr_used_pct}%, M15 Dealing Range: {dealing_range_pct}%).
+   - M15 Swing Provenance & Caps: {m15_candidates_summary}
+   - You MUST select `stop_loss`, `take_profit_1`, and `take_profit_2` strictly from these M15 structural candidates (or return `"WAIT"` / `"PRE_TRIGGER"`). NEVER invent distant H4/D1/Weekly air-targets.
+4. Two-Stage M1 Plan Protocol & Dynamic Protection Plan:
+   - Populate `plan_zone_low`, `plan_zone_high`, `plan_invalidation`, `required_m1_trigger_type` (`M1_SWEEP_DISPLACEMENT` | `M1_CHOCH` | `M1_ANY`), and `plan_ttl_minutes` whenever arming a setup for the deterministic M1 watcher.
+   - Define `breakeven_trigger_price` (price where position moves SL to Entry + Spread at +0.60R, or 50% of TP1 if TP1 < 1.0R; 70% partial close at M15 TP1; runner trailed on M15 swings).
 
 ================================================================================
 SECTION 4: PRE-TRIGGER RADAR PROTOCOL
@@ -291,6 +358,10 @@ SECTION 4: PRE-TRIGGER RADAR PROTOCOL
 If Gate 1 & Gate 2 are aligned (clear HTF trend/range + clean liquidity zone ahead), ONLY Gate 3 has not fired yet because price is still approaching the zone:
 - Output `decision: "PRE_TRIGGER"`.
 - Populate `radar_setup` with the exact price zone to monitor, required candlestick trigger condition, invalidation level, and TTL (`expires_in_minutes`: 90-180 for `SCALP`, 720-1440 for `SWING`).
+
+ANTI-CLIPPING & M15 SHORT-HORIZON SWING MANDATE:
+- Once a position is open, DO NOT recommend `AUTO_RULE_EXIT` merely because a trade is `+0.3R` to `+0.8R` in profit; let the deterministic `position_manager.py` manage profit extraction and M15 swing runner trailing.
+- Anchor `take_profit_1` (`TP1`) and `take_profit_2` (`TP2`) strictly to confirmed M15 swing highs/lows, EQH/EQL, or unfilled M15 FVG edges (capped by M15 ATR x N, symbol cap, and 0.5x ADR-14).
 
 ================================================================================
 SECTION 5: STRICT DETERMINISTIC JSON OUTPUT SCHEMA
@@ -318,6 +389,14 @@ Respond ONLY with raw, valid JSON matching this exact structure (no markdown wra
   "net_rr_ratio": null,
   "blocking_rule_code": null,
   "mtf_confluence_summary": "Institutional synthesis of HTF bias, liquidity swept, candlestick trigger, and target liquidity pool.",
+  "primary_invalidation_risk": "Nearest opposing liquidity wall or macro event that invalidates this thesis.",
+  "recommended_hold_hours": 2,
+  "alternative_horizon_plan": {{
+    "style": "SCALP" | "SWING",
+    "tp1": null,
+    "net_rr": null,
+    "viability": "HIGH" | "LOW"
+  }},
   "radar_setup": {{
     "is_active": false,
     "trigger_zone_price": null,
@@ -343,14 +422,23 @@ def build_supervisor_prompt(context: Dict[str, Any]) -> str:
     if not utc_ts:
         utc_ts = now_utc().strftime("%Y-%m-%d %H:%M:%S UTC")
 
-    return INSTITUTIONAL_5_GATE_SUPERVISOR_PROMPT.format(
+    from backend.app.core.friction_caps import get_max_spread_pct_of_sl
+
+    _style = str(context.get("trade_style", "SCALP")).upper()
+    _caps_scalp = get_max_spread_pct_of_sl(symbol, "SCALP")
+    _caps_swing = get_max_spread_pct_of_sl(symbol, "SWING")
+    _caps_now = _caps_scalp if _style == "SCALP" else _caps_swing
+
+    prompt = INSTITUTIONAL_5_GATE_SUPERVISOR_PROMPT.format(
         symbol=symbol,
         asset_class=context.get("asset_class", spec.asset_class if spec else "COMMODITIES"),
         digits=digits,
         pip_size=pip_size,
+        htf_bias_consensus=context.get("htf_bias_consensus", "NEUTRAL (H4/H2/H1)"),
+        m15_candidates_summary=context.get("m15_candidates_summary", "M15 structural levels computed dynamically."),
         trade_style=context.get("trade_style", "SCALP"),
-        planning_tf=context.get("planning_tf", "M15"),
-        execution_tf=context.get("execution_tf", "M5"),
+        planning_tf=context.get("planning_tf", "H4/H2/H1"),
+        execution_tf=context.get("execution_tf", "M1"),
         utc_timestamp=utc_ts,
         active_session=context.get("active_session", "LONDON_OPEN"),
         rollover_blackout_status=context.get("rollover_blackout_status", "INACTIVE (Normal Trading Hours)"),
@@ -358,6 +446,9 @@ def build_supervisor_prompt(context: Dict[str, Any]) -> str:
         ask=context.get("ask", 0.0),
         current_spread_points=context.get("current_spread_points", 0),
         spread_pct_of_sl=context.get("spread_pct_of_sl", 0.0),
+        max_spread_pct_of_sl=_caps_now,
+        scalp_spread_cap_pct=_caps_scalp,
+        swing_spread_cap_pct=_caps_swing,
         htf_atr=context.get("htf_atr", 1.25 if digits == 2 else 0.0015),
         ltf_atr=context.get("ltf_atr", 0.45 if digits == 2 else 0.0005),
         adr_used_pct=context.get("adr_used_pct", 45.0),
@@ -367,7 +458,41 @@ def build_supervisor_prompt(context: Dict[str, Any]) -> str:
         upcoming_high_impact_news=context.get("upcoming_high_impact_news", "None (No Tier-1 news in next 60m)"),
         open_positions_summary=context.get("open_positions_summary", "None (Zero Exposure)"),
         active_learned_rules_json=context.get("active_learned_rules_json", "[]"),
+        candidate_sl=context.get("candidate_sl", "N/A"),
+        candidate_tp1_nearest_h1=context.get("candidate_tp1_nearest_h1", "N/A"),
+        candidate_tp2_nearest_h4=context.get("candidate_tp2_nearest_h4", "N/A"),
     )
+    lessons_block = str(context.get("validated_lessons_block") or "").strip()
+    if lessons_block:
+        prompt = f"{prompt}\n\n{lessons_block}"
+    return prompt
+
+def sanitize_gemini_api_key(raw_key: Optional[str]) -> str:
+    """Strip surrounding whitespace, quotes, zero-width chars, and accidental env prefixes."""
+    if not raw_key:
+        return ""
+    cleaned = str(raw_key).replace("\u200b", "").replace("\ufeff", "").strip()
+    for prefix in ("GEMINI_API_KEY=", "GOOGLE_API_KEY="):
+        if cleaned.upper().startswith(prefix):
+            cleaned = cleaned[len(prefix):].strip()
+    cleaned = cleaned.strip('"').strip("'").strip()
+    return cleaned
+
+
+def build_gemini_client(api_key: str, *, prefer_vertex: bool = False) -> Tuple[genai.Client, str]:
+    """Build the official google-genai Client.
+
+    - Defaults to Google AI Studio (`generativelanguage.googleapis.com`, `v1beta`), which accepts
+      both classic `AIza...` keys and Gemini Developer API `AQ.` keys (including `gemini-3.8-flash`
+      and `gemini-3.5-flash-lite`).
+    - When `prefer_vertex=True` (fallback for Vertex AI Express-only `AQ.` keys when AI Studio
+      returns `API_KEY_INVALID`), routes to `vertexai=True` (`aiplatform.googleapis.com`).
+    """
+    cleaned = sanitize_gemini_api_key(api_key)
+    if prefer_vertex and cleaned.startswith("AQ."):
+        return genai.Client(vertexai=True, api_key=cleaned), "VERTEX_AI_EXPRESS"
+    return genai.Client(api_key=cleaned, http_options={"api_version": "v1beta"}), "AI_STUDIO"
+
 
 class GeminiSupervisor:
     """Supervises live pair setups and writes analysis reports."""
@@ -397,7 +522,9 @@ class GeminiSupervisor:
             if not st or not st.gemini_api_key_enc:
                 return None, self._model_name
 
-            raw_key = crypto_vault.decrypt_secret(st.gemini_api_key_enc).strip()
+            raw_key = sanitize_gemini_api_key(crypto_vault.decrypt_secret(st.gemini_api_key_enc))
+            if not raw_key:
+                return None, self._model_name
             raw_model = (st.gemini_live_model or "gemini-3.8-flash").strip().removeprefix("models/")
             # Auto-migrate deprecated 2.5 or 3.1-pro models in live setting
             if "2.5" in raw_model or "2.0" in raw_model or "3.1-pro" in raw_model:
@@ -405,9 +532,9 @@ class GeminiSupervisor:
             self._model_name = raw_model
 
             if raw_key != self._cached_api_key or self._client is None:
-                self._client = genai.Client(api_key=raw_key, http_options={"api_version": "v1beta"})
+                self._client, key_mode = build_gemini_client(raw_key)
                 self._cached_api_key = raw_key
-                logger.info(f"Initialized google-genai Client with model: {self._model_name}")
+                logger.info(f"Initialized google-genai Client ({key_mode}) with model: {self._model_name}")
 
             return self._client, self._model_name
         except Exception as e:
@@ -754,23 +881,8 @@ class GeminiSupervisor:
         price = packet.ask if packet.ask > 0 else (packet.bid or 1.0)
         is_bullish = packet.scalp_bias_m15_h1 == "BULLISH" or packet.swing_bias_h4_d1 == "BULLISH"
         bias = "BULLISH_WATCH" if is_bullish else "BEARISH_WATCH"
-        atr_est = max(0.0015, spread_price * 10)
-        if packet.symbol.startswith("GOLD"):
-            atr_est = max(4.5, spread_price * 8)
-        elif "SILVER" in packet.symbol:
-            atr_est = max(0.25, spread_price * 8)
-        elif "OIL" in packet.symbol or "BRENT" in packet.symbol:
-            atr_est = max(0.85, spread_price * 10)
-        elif "JPY" in packet.symbol:
-            atr_est = max(0.20, spread_price * 10)
-        elif "BTC" in packet.symbol:
-            atr_est = max(450.0, spread_price * 8)
-        elif "ETH" in packet.symbol:
-            atr_est = max(30.0, spread_price * 8)
-        elif "SOL" in packet.symbol:
-            atr_est = max(2.0, spread_price * 8)
-        elif "XRP" in packet.symbol:
-            atr_est = max(0.02, spread_price * 8)
+        from backend.app.core.instruments import get_atr_fallback
+        atr_est = max(get_atr_fallback(packet.symbol), spread_price * 8)
 
         if is_bullish:
             p_entry = round(price - (atr_est * 0.4), digits)
@@ -868,6 +980,10 @@ class GeminiSupervisor:
             response = None
             latency_ms = 0
             chosen_model = model_name.replace("models/", "") if model_name else "gemini-3.8-flash"
+            prompt_context: Dict[str, Any] = {
+                "planning_tf": scalp_p_tf,
+                "execution_tf": scalp_e_tf,
+            }
 
             if client is not None:
                 try:
@@ -912,7 +1028,7 @@ class GeminiSupervisor:
                     chosen_model = clean_m
                     latency_ms = 0
 
-                    spec = INSTRUMENT_UNIVERSE.get(packet.symbol) or INSTRUMENT_UNIVERSE.get(f"{packet.symbol}#")
+                    spec = get_symbol_spec(packet.symbol)
                     digits = spec.digits if spec else 2
                     pip_size = spec.tick_size if spec else 0.01
 
@@ -955,7 +1071,12 @@ class GeminiSupervisor:
 
                     exec_d = packet.timeframe_breakdown.get(exec_tf, {})
                     pats = exec_d.get("detected_patterns", [])
-                    pat_str = ", ".join(p.get("name", "") for p in pats[:3]) if pats else "Clean market structure"
+                    pat_str = ", ".join(
+                        p.get("pattern") or p.get("pattern_name") or p.get("name", "")
+                        for p in pats[:3]
+                    ).strip(", ") if pats else "Clean market structure"
+                    if not pat_str:
+                        pat_str = "Clean market structure"
                     last_3_candles_anatomy = f"{exec_tf} PA: {pat_str} (ATR14: {ltf_atr}, RSI14: {exec_d.get('rsi14', 50.0)})"
 
                     now_u = now_utc()
@@ -972,6 +1093,63 @@ class GeminiSupervisor:
                     except Exception as oe:
                         logger.debug(f"Could not load open positions for prompt summary: {oe}")
 
+                    # Compute constrained structural candidate levels (prefer pre-computed compute_short_horizon_targets from MarketPacket)
+                    sh_t = getattr(packet, "short_horizon_targets", None) or {}
+                    if sh_t.get("candidate_sl") and sh_t.get("candidate_tp1_nearest_h1") and sh_t.get("candidate_tp2_nearest_h4"):
+                        cand_sl = round(float(sh_t["candidate_sl"]), digits)
+                        cand_tp1 = round(float(sh_t["candidate_tp1_nearest_h1"]), digits)
+                        cand_tp2 = round(float(sh_t["candidate_tp2_nearest_h4"]), digits)
+                        if sh_t.get("adr_used_pct") is not None:
+                            adr_used_pct = float(sh_t["adr_used_pct"])
+                        if sh_t.get("dealing_range_pct") is not None:
+                            dealing_range_pct = float(sh_t["dealing_range_pct"])
+                    else:
+                        cand_dir = "BUY" if packet.swing_bias_h4_d1 == "BULLISH" or packet.scalp_bias_m15_h1 == "BULLISH" else "SELL"
+                        ref_entry = float(packet.ask if cand_dir == "BUY" else packet.bid) or float(h1_d.get("close") or 1.0)
+                        trig_atr = float(exec_d.get("atr14") or ltf_atr or (ref_entry * 0.002))
+                        front_run = 0.15 * trig_atr
+                        cand_sl_dist = max(1.25 * trig_atr, 0.0001)
+                        cand_sl = round((ref_entry - cand_sl_dist) if cand_dir == "BUY" else (ref_entry + cand_sl_dist), digits)
+
+                        h1_highs = [float(x) - front_run for x in h1_d.get("key_highs", []) if float(x) - front_run > ref_entry]
+                        h1_lows = [float(x) + front_run for x in h1_d.get("key_lows", []) if float(x) + front_run < ref_entry]
+                        h4_highs = [float(x) - front_run for x in h4_d.get("key_highs", []) if float(x) - front_run > ref_entry]
+                        h4_lows = [float(x) + front_run for x in h4_d.get("key_lows", []) if float(x) + front_run < ref_entry]
+
+                        if cand_dir == "BUY":
+                            cand_tp1 = min(h1_highs) if h1_highs else (ref_entry + 1.40 * cand_sl_dist)
+                            cand_tp2 = min(h4_highs) if h4_highs else (ref_entry + 2.20 * cand_sl_dist)
+                        else:
+                            cand_tp1 = max(h1_lows) if h1_lows else (ref_entry - 1.40 * cand_sl_dist)
+                            cand_tp2 = max(h4_lows) if h4_lows else (ref_entry - 2.20 * cand_sl_dist)
+
+                        adr_cap = (0.65 if is_scalp else 1.25) * adr14 if adr14 > 0 else 0.0
+                        spec_cap = float(getattr(spec, "max_tp_price_distance", 0.0) or 0.0) if spec else 0.0
+                        caps = [c for c in (adr_cap, spec_cap) if c > 0]
+                        if caps:
+                            hard_cap = min(caps)
+                            if abs(cand_tp2 - ref_entry) > hard_cap:
+                                cand_tp2 = (ref_entry + hard_cap) if cand_dir == "BUY" else (ref_entry - hard_cap)
+                            if abs(cand_tp1 - ref_entry) > hard_cap:
+                                cand_tp1 = (ref_entry + hard_cap * 0.70) if cand_dir == "BUY" else (ref_entry - hard_cap * 0.70)
+
+                        cand_tp1 = round(cand_tp1, digits)
+                        cand_tp2 = round(cand_tp2, digits)
+
+                    spread_price_val = (
+                        abs(float(packet.ask) - float(packet.bid))
+                        if (packet.ask > packet.bid > 0)
+                        else (float(packet.spread_points) * float(pip_size))
+                    )
+                    ref_p_for_spread = float(packet.ask or packet.bid or 0.0)
+                    sl_dist_for_spread = abs(ref_p_for_spread - float(cand_sl)) if (ref_p_for_spread > 0 and cand_sl) else 0.0
+                    if sl_dist_for_spread > 0:
+                        real_spread_pct_of_sl = round((spread_price_val / sl_dist_for_spread) * 100.0, 2)
+                    elif ltf_atr > 0:
+                        real_spread_pct_of_sl = round((spread_price_val / (1.25 * ltf_atr)) * 100.0, 2)
+                    else:
+                        real_spread_pct_of_sl = round(float(packet.spread_points) * 0.01, 2)
+
                     prompt_context = {
                         "symbol": packet.symbol,
                         "asset_class": packet.asset_class,
@@ -987,7 +1165,7 @@ class GeminiSupervisor:
                         "bid": packet.bid,
                         "ask": packet.ask,
                         "current_spread_points": packet.spread_points,
-                        "spread_pct_of_sl": round(float(packet.spread_points * 0.1), 1),
+                        "spread_pct_of_sl": real_spread_pct_of_sl,
                         "htf_atr": htf_atr,
                         "ltf_atr": ltf_atr,
                         "adr_used_pct": adr_used_pct,
@@ -1002,7 +1180,47 @@ class GeminiSupervisor:
                         "open_positions_summary": open_positions_summary,
                         "active_learned_rules_json": json.dumps(active_rules, indent=2),
                         "max_spread_points": max_sp,
+                        "candidate_sl": cand_sl,
+                        "candidate_tp1_nearest_h1": cand_tp1,
+                        "candidate_tp2_nearest_h4": cand_tp2,
+                        "htf_bias_consensus": (
+                            f"{packet.htf_bias_consensus.get('consensus', 'NEUTRAL')} "
+                            f"({packet.htf_bias_consensus.get('per_tf', {})})"
+                            if getattr(packet, "htf_bias_consensus", None)
+                            else "NEUTRAL"
+                        ),
+                        "m15_candidates_summary": (
+                            f"SL={sh_t.get('sl_source', 'M15')} | TP1={sh_t.get('tp1_source', 'M15')} | "
+                            f"TP2={sh_t.get('tp2_source', 'M15')} | Caps={sh_t.get('caps_applied', [])}"
+                            if sh_t
+                            else "M15 swings pending"
+                        ),
                     }
+                    # Phase 3.8: Inject token-budgeted top-K validated lessons + nearest-neighbor past trades
+                    try:
+                        from backend.app.ai_brain.learning.lessons_memory import get_prompt_learning_context
+
+                        if db is not None:
+                            _lctx = get_prompt_learning_context(
+                                db=db,
+                                symbol=packet.symbol,
+                                mode=trade_style,
+                                current_features={
+                                    "session": infer_session_tag(now_utc()),
+                                    "entry_hour_utc": now_utc().hour,
+                                    "weekday": now_utc().weekday(),
+                                    "htf_consensus": (packet.htf_bias_consensus or {}).get("consensus", "NEUTRAL"),
+                                    "spread_pct_of_sl": real_spread_pct_of_sl,
+                                    "adr_used_pct": adr_used_pct,
+                                    "dealing_range_pct": dealing_range_pct,
+                                },
+                                max_lessons=8,
+                                max_neighbors=3,
+                            )
+                            prompt_context["validated_lessons_block"] = _lctx.get("prompt_block", "")
+                    except Exception as _lerr:
+                        logger.debug(f"Lessons memory prompt context note: {_lerr}")
+
                     dyn_system_instruction = build_supervisor_prompt(prompt_context)
 
                     for try_m in ordered_models:
@@ -1036,6 +1254,24 @@ class GeminiSupervisor:
 
             if analysis_result is None:
                 analysis_result = self._fallback_deterministic_supervision(packet, active_rules, pattern_memory)
+
+            # Python Post-LLM Safeguard: if ADR > 75% on a SWING, cap TP2 = TP1 (100% exit at nearest H1 swing)
+            try:
+                d1_b = packet.timeframe_breakdown.get("D1", {})
+                adr14_chk = float(d1_b.get("atr14", 0.0))
+                if adr14_chk > 0 and packet.pdh is not None and packet.pdl is not None:
+                    used_pct_chk = (abs(float(packet.bid) - float(packet.pdl)) / adr14_chk) * 100.0
+                else:
+                    used_pct_chk = 0.0
+                if used_pct_chk > 75.0 and (analysis_result.trade_style or "").upper() == "SWING":
+                    if analysis_result.take_profit_1 is not None:
+                        analysis_result.take_profit_2 = analysis_result.take_profit_1
+                        analysis_result.tp2 = analysis_result.take_profit_1
+                        analysis_result.trade_plan_thesis = (
+                            f"[ADR-CAPPED >75%: TP2=TP1] {analysis_result.trade_plan_thesis}"
+                        ).strip()
+            except Exception as adr_err:
+                logger.debug(f"ADR post-LLM safeguard note: {adr_err}")
 
             # Determine execution_status
             if analysis_result.decision.startswith("EXECUTE") or analysis_result.decision in ("PLACE_LIMIT", "STAGE_PENDING"):
@@ -1079,10 +1315,25 @@ class GeminiSupervisor:
                     "projected_rr": analysis_result.net_rr_ratio or 2.0,
                     "planned_tp1": analysis_result.take_profit_1 or analysis_result.tp1,
                     "planned_tp2": analysis_result.take_profit_2 or analysis_result.tp2,
+                    "primary_invalidation_risk": analysis_result.primary_invalidation_risk,
+                    "recommended_hold_hours": analysis_result.recommended_hold_hours,
+                    "alternative_horizon_plan": (
+                        analysis_result.alternative_horizon_plan.model_dump()
+                        if analysis_result.alternative_horizon_plan
+                        else None
+                    ),
                 }
+
+            # Record which of Gemini's 5 gates stopped the trade (WAIT / PRE_TRIGGER only)
+            wait_gate_key: Optional[str] = None
+            wait_gate_reason: Optional[str] = None
+            if not (analysis_result.decision.startswith("EXECUTE") or analysis_result.decision in ("PLACE_LIMIT", "STAGE_PENDING")):
+                wait_gate_key, wait_gate_reason = extract_wait_gate(analysis_result.gate_audit)
 
             # Create Report Entity
             report = GeminiAnalysisReport(
+                wait_gate=wait_gate_key,
+                wait_gate_reason=wait_gate_reason,
                 account_type=account_type.upper(),
                 symbol=packet.symbol,
                 scanned_at_utc=now_utc(),
@@ -1190,7 +1441,7 @@ class GeminiSupervisor:
                 (TradingPairBot.symbol == symbol) | (TradingPairBot.symbol == f"{symbol}#")
             ).first()
             active_rules = self.get_active_rules(symbol, db=db)
-            spec = INSTRUMENT_UNIVERSE.get(symbol) or INSTRUMENT_UNIVERSE.get(f"{symbol}#")
+            spec = get_symbol_spec(symbol)
 
             digits = spec.digits if spec else (pair.digits if pair else 2)
             pip_size = spec.tick_size if spec else 0.01
@@ -1222,6 +1473,77 @@ class GeminiSupervisor:
         finally:
             if close_db:
                 db.close()
+
+    async def review_open_position_reversal(
+        self,
+        symbol: str,
+        direction: str,
+        current_r: float,
+        peak_r: float,
+        reversal_reason: str,
+        last_bar_high: float,
+        last_bar_low: float,
+        atr_val: float,
+        digits: int = 2,
+        db: Optional[Session] = None,
+        use_ai: bool = True,
+    ) -> Dict[str, Any]:
+        """
+        Lightweight Gemini + deterministic position reversal review triggered ONLY when
+        a profitable open trade (>= +0.55R) fires a confirmed LTF MSS or Liquidity Sweep reversal.
+        Returns: {"decision": "CLOSE_PROFIT_NOW" | "HOLD_WITH_TIGHT_SL", "tight_sl": float, "reason": str}
+        """
+        is_buy = direction.upper() == "BUY"
+        tight_sl = round(
+            (last_bar_low - 0.15 * atr_val) if is_buy else (last_bar_high + 0.15 * atr_val),
+            digits,
+        )
+
+        client, model_name = self.get_client(db) if use_ai else (None, self._model_name)
+        if not client:
+            should_close = ("MSS" in reversal_reason.upper() and current_r >= 0.65) or (
+                peak_r >= 0.85 and (peak_r - current_r) >= 0.25
+            )
+            return {
+                "decision": "CLOSE_PROFIT_NOW" if should_close else "HOLD_WITH_TIGHT_SL",
+                "tight_sl": tight_sl,
+                "reason": f"Deterministic Reversal Review: {reversal_reason}",
+            }
+
+        try:
+            prompt = (
+                f"You are supervising a LIVE profitable {direction} position on {symbol}.\n"
+                f"Current R: +{current_r:.2f}R | Peak HWM R: +{peak_r:.2f}R\n"
+                f"Reversal Signal Detected: {reversal_reason}\n"
+                f"Decide strictly whether to CLOSE_PROFIT_NOW (bank profit immediately) or "
+                f"HOLD_WITH_TIGHT_SL (tighten SL to {tight_sl}).\n"
+                f'Respond ONLY with JSON: {{"decision": "CLOSE_PROFIT_NOW" | "HOLD_WITH_TIGHT_SL", "reason": "short explanation"}}'
+            )
+            response = await client.aio.models.generate_content(
+                model=model_name,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    temperature=0.1,
+                    response_mime_type="application/json",
+                ),
+            )
+            parsed = json.loads((response.text or "{}").strip())
+            dec = parsed.get("decision", "HOLD_WITH_TIGHT_SL")
+            if dec not in ("CLOSE_PROFIT_NOW", "HOLD_WITH_TIGHT_SL"):
+                dec = "HOLD_WITH_TIGHT_SL"
+            return {
+                "decision": dec,
+                "tight_sl": tight_sl,
+                "reason": parsed.get("reason", reversal_reason),
+            }
+        except Exception as e:
+            logger.debug(f"Gemini reversal review fallback for {symbol}: {e}")
+            should_close = ("MSS" in reversal_reason.upper() and current_r >= 0.65)
+            return {
+                "decision": "CLOSE_PROFIT_NOW" if should_close else "HOLD_WITH_TIGHT_SL",
+                "tight_sl": tight_sl,
+                "reason": f"Fallback Reversal Review: {reversal_reason}",
+            }
 
 
 gemini_supervisor = GeminiSupervisor()

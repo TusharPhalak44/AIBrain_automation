@@ -1,8 +1,10 @@
 """Health and System Status API Routes."""
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
+import secrets
 from sqlalchemy.orm import Session
 from sqlalchemy import text
+from backend.app.core.auth import ensure_api_auth_token, require_api_auth
 from backend.app.core.clock_sync import now_utc, to_ist_str
 from backend.app.core.watchdog import watchdog
 from backend.app.db.session import get_db
@@ -11,10 +13,22 @@ from backend.app.mt5_bridge.connector import mt5_connector
 router = APIRouter(prefix="/health", tags=["System Health"])
 
 
+def _is_authenticated_request(request: Request) -> bool:
+    auth_hdr = request.headers.get("authorization") or ""
+    if not auth_hdr.lower().startswith("bearer "):
+        return False
+    token = auth_hdr[7:].strip()
+    expected = ensure_api_auth_token()
+    return bool(token and expected and secrets.compare_digest(token, expected))
+
+
 @router.get("")
-async def get_health(db: Session = Depends(get_db)):
-    """Comprehensive health check for DB, MT5 IPC, and Watchdog."""
-    # Check MySQL
+async def get_health(request: Request, db: Session = Depends(get_db)):
+    """
+    Phase 4.4 Health Endpoint:
+    - Unauthenticated callers receive ONLY minimal status, UTC/IST timestamps, and component booleans.
+    - Authenticated Bearer callers receive full diagnostics (`gemini_calls`, `startup_validation`, detailed components).
+    """
     db_ok = False
     try:
         res = db.execute(text("SELECT 1")).scalar()
@@ -22,10 +36,32 @@ async def get_health(db: Session = Depends(get_db)):
     except Exception:
         db_ok = False
 
+    now = now_utc()
+    status_val = "HEALTHY" if (db_ok and watchdog.db_healthy) else "DEGRADED"
+
+    if not _is_authenticated_request(request):
+        return {
+            "status": status_val,
+            "current_time_utc": now.isoformat(),
+            "current_time_ist": to_ist_str(now),
+            "components": {
+                "mysql": db_ok and watchdog.db_healthy,
+                "mt5_bridge": bool(mt5_connector.is_connected),
+                "watchdog": bool(watchdog._running),
+            },
+        }
+
+    from backend.app.ai_brain.scheduler import scheduler
+    from backend.app.core.startup_validator import validate_startup_auto_readiness
+
+    startup_check = validate_startup_auto_readiness(db, enforce_downgrade=False) if db_ok else {"auto_ready": False, "warnings": ["DB disconnected"]}
+
     return {
-        "status": "HEALTHY" if (db_ok and watchdog.db_healthy) else "DEGRADED",
-        "current_time_utc": now_utc().isoformat(),
-        "current_time_ist": to_ist_str(now_utc()),
+        "status": status_val,
+        "current_time_utc": now.isoformat(),
+        "current_time_ist": to_ist_str(now),
+        "gemini_calls": scheduler.get_gemini_call_counters(),
+        "startup_validation": startup_check,
         "components": {
             "mysql": {
                 "status": "CONNECTED" if db_ok else "DISCONNECTED",
@@ -43,7 +79,7 @@ async def get_health(db: Session = Depends(get_db)):
     }
 
 
-@router.post("/smoke-check")
+@router.post("/smoke-check", dependencies=[Depends(require_api_auth)])
 async def execute_smoke_check(db: Session = Depends(get_db)):
     """1-Click Comprehensive System Smoke Check across all operational bridges."""
     import time
@@ -51,6 +87,7 @@ async def execute_smoke_check(db: Session = Depends(get_db)):
 
     t0 = time.perf_counter()
     results = {}
+    st = None
 
     # 1. MySQL Health
     try:

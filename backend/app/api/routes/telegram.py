@@ -103,9 +103,20 @@ def get_telegram_config_route(db: Session = Depends(get_db)):
 @router.patch("/config")
 def update_telegram_config_route(payload: dict, db: Session = Depends(get_db)):
     """Update Telegram bot credentials and alert category subscription toggles."""
+    from pydantic import ValidationError
     from backend.app.api.routes.ai_brain import update_telegram_config, TelegramConfigUpdateSchema
-    schema = TelegramConfigUpdateSchema(**payload)
+    try:
+        schema = TelegramConfigUpdateSchema(**payload)
+    except ValidationError as ve:
+        raise HTTPException(status_code=422, detail=ve.errors())
     return update_telegram_config(schema, db)
+
+
+@router.post("/detect-chat-id")
+async def detect_telegram_chat_id_route(db: Session = Depends(get_db)):
+    """Auto-detect bot username via getMe and recent numeric user/group chat IDs via getUpdates."""
+    from backend.app.api.routes.ai_brain import detect_telegram_chat_id
+    return await detect_telegram_chat_id(db)
 
 
 @router.post("/test")

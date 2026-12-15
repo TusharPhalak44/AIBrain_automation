@@ -10,16 +10,13 @@ Compiles:
 """
 
 from dataclasses import dataclass, field, asdict
-from datetime import datetime, timezone
-from decimal import Decimal
 import json
 import logging
 from typing import Any, Dict, List, Optional, Tuple
-import numpy as np
 import pandas as pd
 from sqlalchemy.orm import Session
 
-from backend.app.core.clock_sync import now_utc, to_ist_str
+from backend.app.core.clock_sync import mt5_epochs_to_utc, now_utc, to_ist_str
 from backend.app.db.session import SessionLocal
 from backend.app.db.models import TradingPairBot, StrategyScript
 from backend.app.mt5_bridge.connector import mt5_connector
@@ -34,7 +31,7 @@ from backend.app.strategy_lab.indicators import (
     detect_liquidity_sweep,
     scan_all_price_action_patterns,
 )
-from backend.app.strategy_lab.sandbox import StrategySandbox
+from backend.app.strategy_lab.sandbox import StrategySandbox, evaluate_strategy_cached
 from backend.app.ai_brain.news_guard import news_guard, NewsBlackoutResult
 from backend.app.ai_brain.instruments import (
     INSTRUMENT_UNIVERSE,
@@ -52,7 +49,9 @@ TIMEFRAME_MAP = {
     "M1": 1,
     "M5": 5,
     "M15": 15,
+    "M30": 30,
     "H1": 16385,
+    "H2": 16386,
     "H4": 16388,
     "D1": 16408,
 }
@@ -97,6 +96,9 @@ class MarketPacket:
     rollover_spread_guard_active: bool = False
     cme_gap_status: Optional[str] = None
     intermarket_liquidity_impulse: str = "NEUTRAL"
+    short_horizon_targets: Dict[str, Any] = field(default_factory=dict)
+    htf_bias_consensus: Dict[str, Any] = field(default_factory=dict)
+    features: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -132,13 +134,13 @@ class MarketPacketCompiler:
 
             def _fetch():
                 if not mt5.terminal_info():
-                    mt5.initialize()
+                    return None
                 for s in ordered_candidates:
                     mt5.symbol_select(s, True)
                     rates = mt5.copy_rates_from_pos(s, tf_val, 0, count)
                     if rates is not None and len(rates) > 0:
                         df = pd.DataFrame(rates)
-                        df["time"] = pd.to_datetime(df["time"], unit="s", utc=True)
+                        df["time"] = mt5_epochs_to_utc(df["time"])  # server time -> true UTC
                         return df
                 return None
 
@@ -166,7 +168,7 @@ class MarketPacketCompiler:
 
             def _get_tick():
                 if not mt5.terminal_info():
-                    mt5.initialize()
+                    return 0.0, 0.0, 0
                 for s in ordered_candidates:
                     mt5.symbol_select(s, True)
                     tick = mt5.symbol_info_tick(s)
@@ -323,10 +325,9 @@ class MarketPacketCompiler:
                 strat = db.query(StrategyScript).filter_by(id=pair.scalp_strategy_id).first()
                 if strat:
                     try:
-                        sandbox = StrategySandbox(strat.python_code)
                         params = json.loads(strat.default_params_json) if strat.default_params_json else {}
                         eval_scalp_df = df_m15.iloc[:-1] if len(df_m15) > 1 else df_m15
-                        sig = sandbox.evaluate(eval_scalp_df, params=params)
+                        sig = evaluate_strategy_cached(strat.python_code, eval_scalp_df, params=params)
                         if sig and sig.get("signal"):
                             signals["scalp_signal"] = {
                                 "strategy_id": strat.id,
@@ -348,10 +349,9 @@ class MarketPacketCompiler:
                 strat = db.query(StrategyScript).filter_by(id=pair.swing_strategy_id).first()
                 if strat:
                     try:
-                        sandbox = StrategySandbox(strat.python_code)
                         params = json.loads(strat.default_params_json) if strat.default_params_json else {}
                         eval_swing_df = target_swing_df.iloc[:-1] if len(target_swing_df) > 1 else target_swing_df
-                        sig = sandbox.evaluate(eval_swing_df, params=params)
+                        sig = evaluate_strategy_cached(strat.python_code, eval_swing_df, params=params)
                         if sig and sig.get("signal"):
                             signals["swing_signal"] = {
                                 "strategy_id": strat.id,
@@ -433,18 +433,24 @@ class MarketPacketCompiler:
         """
         Produce a complete, structured MarketPacket for the Gemini Supervisory Brain.
         """
-        # Determine asset class
+        # Determine asset class via canonical SSOT instrument registry
+        from backend.app.core.instruments import get_symbol_spec
+        spec = get_symbol_spec(symbol)
         clean_sym = symbol.upper()
         if "GOLD" in clean_sym or "XAU" in clean_sym:
             asset_class = "METAL"
-        elif "BTC" in clean_sym or "ETH" in clean_sym or "SOL" in clean_sym:
+        elif spec:
+            asset_class = spec.asset_class
+        elif "SILVER" in clean_sym or "OIL" in clean_sym or "BRENT" in clean_sym:
+            asset_class = "COMMODITIES"
+        elif any(c in clean_sym for c in ("BTC", "ETH", "SOL", "XRP")):
             asset_class = "CRYPTO"
         else:
             asset_class = "FOREX"
 
-        # Gather timeframes
+        # Gather timeframes (Phase 1.1: includes H2 + M1 in addition to M5, M15, H1, H4, D1)
         dfs = timeframe_dfs or {}
-        required_tfs = ["M5", "M15", "H1", "H4", "D1"]
+        required_tfs = ["M1", "M5", "M15", "H1", "H2", "H4", "D1"]
         for tf in required_tfs:
             if tf not in dfs:
                 fetched = await self.fetch_timeframe_bars(symbol, tf)
@@ -459,10 +465,14 @@ class MarketPacketCompiler:
 
         # Fallback pricing from highest timeframe if tick is unavailable
         if bid <= 0.0:
+            default_spread_pts = int(spec.default_spread_points) if spec else 25
+            tick_sz = float(spec.tick_size) if spec else 0.01
             for tf_key in ("M15", "H1", "M5", "H4", "D1"):
                 if tf_key in dfs and len(dfs[tf_key]) > 0:
                     c = float(dfs[tf_key]["close"].iloc[-1])
-                    bid, ask, spread = c, c + 0.25, 25
+                    bid = c
+                    ask = round(c + (default_spread_pts * tick_sz), spec.digits if spec else 2)
+                    spread = default_spread_pts
                     break
 
         # Analyze each timeframe
@@ -478,13 +488,27 @@ class MarketPacketCompiler:
         # Structural high/lows
         pdh, pdl = self.extract_pdh_pdl(dfs.get("D1"))
 
-        # Bias composites
+        # HTF Bias Consensus across H4 / H2 / H1 (Phase 1.1)
+        from backend.app.ai_brain.swing_structure_engine import compute_htf_bias_consensus
+        htf_consensus = compute_htf_bias_consensus(
+            df_h4=dfs.get("H4"),
+            df_h2=dfs.get("H2"),
+            df_h1=dfs.get("H1"),
+            exclude_forming=True,
+            symbol=symbol,
+        )
+
+        # Bias composites (backward-compatible fields synchronized with H4/H2/H1 consensus)
         h4_bias = tf_analyses.get("H4", {}).get("bias", "CHOP")
         d1_bias = tf_analyses.get("D1", {}).get("bias", "CHOP")
         swing_bias = (
-            "BULLISH" if h4_bias == "BULLISH" and d1_bias == "BULLISH"
-            else "BEARISH" if h4_bias == "BEARISH" and d1_bias == "BEARISH"
-            else h4_bias if h4_bias in ("BULLISH", "BEARISH") else "CHOP"
+            htf_consensus["consensus"]
+            if htf_consensus.get("consensus") in ("BULLISH", "BEARISH")
+            else (
+                "BULLISH" if h4_bias == "BULLISH" and d1_bias == "BULLISH"
+                else "BEARISH" if h4_bias == "BEARISH" and d1_bias == "BEARISH"
+                else h4_bias if h4_bias in ("BULLISH", "BEARISH") else "CHOP"
+            )
         )
 
         m15_bias = tf_analyses.get("M15", {}).get("bias", "CHOP")
@@ -521,17 +545,9 @@ class MarketPacketCompiler:
             cme_gap_status = "TRACKED"
             rollover_spread_guard_active = False
         else:
-            # Gold Session awareness
-            if 0.0 <= time_decimal < 7.0:
-                session_tag = "ASIAN_RANGE"
-            elif 7.0 <= time_decimal < 11.0:
-                session_tag = "LONDON_OPEN"
-            elif 12.5 <= time_decimal < 16.5:
-                session_tag = "NY_OVERLAP"
-            elif 16.5 <= time_decimal < 21.0:
-                session_tag = "NY_AFTERNOON"
-            else:
-                session_tag = "OFF_HOURS_ROLLOVER"
+            from backend.app.core.instruments import infer_session_tag
+            raw_sess = infer_session_tag(now)
+            session_tag = "OFF_HOURS_ROLLOVER" if raw_sess == "OFF_HOURS" else raw_sess
 
             cme_gap_status = None
             # Daily broker rollover spread guard (23:50-01:05 server time ~ 21:50-23:05 UTC)
@@ -542,6 +558,27 @@ class MarketPacketCompiler:
             )
 
         impulse = cross_pair_mom.get("intermarket_liquidity_impulse", "NEUTRAL")
+
+        # V5 Phase 2: Shared leak-free feature vector & live ToD spread capture
+        shared_features: Dict[str, Any] = {}
+        try:
+            from backend.app.data_layer.feature_pipeline import compute_features
+            shared_features = compute_features(
+                bars_by_tf=dfs,
+                as_of_time=now,
+                symbol=symbol,
+                primary_tf="M15",
+                spread_points=float(spread) if spread > 0 else None,
+            )
+        except Exception as _fe:
+            logger.debug(f"Shared compute_features note for {symbol}: {_fe}")
+
+        if spread > 0 and live_tick is None and mt5_connector.is_connected:
+            try:
+                from backend.app.data_layer.cost_history import cost_history_service
+                cost_history_service.record_live_spread_tick(db=db, symbol=symbol, spread_points=spread, timestamp_utc=now)
+            except Exception:
+                pass
 
         return MarketPacket(
             symbol=symbol,
@@ -564,6 +601,8 @@ class MarketPacketCompiler:
             rollover_spread_guard_active=rollover_spread_guard_active,
             cme_gap_status=cme_gap_status,
             intermarket_liquidity_impulse=impulse,
+            htf_bias_consensus=htf_consensus,
+            features=shared_features,
         )
 
 

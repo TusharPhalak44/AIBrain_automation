@@ -3,10 +3,10 @@
 import csv
 import io
 import logging
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any, Dict, List, Optional
 import openpyxl
-from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+from openpyxl.styles import Font, PatternFill, Alignment
 from reportlab.lib.pagesizes import letter
 from reportlab.lib import colors
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
@@ -30,27 +30,68 @@ def _format_price_for_export(val: Any, symbol: str) -> str:
         return str(val)
 
 
+def _compute_export_r_multiple(t: TradeLedger) -> Optional[float]:
+    """Compute R:R strictly against immutable initial_sl (Net_PnL / Initial_Risk_USD or price ratio)."""
+    ref_sl = float(t.initial_sl if getattr(t, "initial_sl", None) and float(t.initial_sl) > 0 else (t.sl or 0))
+    entry_p = float(t.entry_price or 0)
+    if ref_sl > 0 and entry_p > 0:
+        init_risk_price = abs(entry_p - ref_sl)
+        if init_risk_price > 0:
+            sym = t.symbol or ""
+            spec = INSTRUMENT_UNIVERSE.get(sym) or INSTRUMENT_UNIVERSE.get(f"{sym}#") or INSTRUMENT_UNIVERSE.get(sym.rstrip("#"))
+            init_lots = float(t.initial_lots or t.lots or 0.01)
+            if spec and spec.tick_size > 0 and spec.tick_value > 0 and t.net_pnl is not None and float(t.net_pnl) != 0.0:
+                init_risk_usd = (init_risk_price / spec.tick_size) * spec.tick_value * init_lots
+                if init_risk_usd > 0:
+                    return round(float(t.net_pnl) / init_risk_usd, 2)
+            if t.exit_price and float(t.exit_price) > 0:
+                gain = (float(t.exit_price) - entry_p) if t.direction == "BUY" else (entry_p - float(t.exit_price))
+                return round(gain / init_risk_price, 2)
+    return float(t.r_multiple) if t.r_multiple is not None else None
+
+
 class ReportExporter:
     """Exports performance tear-sheets and shares them directly via Telegram."""
 
     @staticmethod
-    def _fetch_trades(account_type: Optional[str] = None, session: Optional[Any] = None) -> List[TradeLedger]:
-        """Fetch trades from TradeLedger."""
-        if session is not None:
-            query = session.query(TradeLedger)
+    def _fetch_trades(
+        account_type: Optional[str] = None,
+        session: Optional[Any] = None,
+        scope: str = "current",
+    ) -> List[TradeLedger]:
+        """Fetch trades from TradeLedger, scoped to active epoch by default or scope=all_time."""
+        from backend.app.db.epoch_utils import get_pnl_reset_timestamp
+
+        def _run_query(db_sess):
+            query = db_sess.query(TradeLedger)
             if account_type:
                 query = query.filter(TradeLedger.account_type == account_type.upper())
+            if scope.lower() != "all_time":
+                reset_ts = get_pnl_reset_timestamp(db_sess)
+                if reset_ts is not None:
+                    query = query.filter(
+                        (TradeLedger.status != "CLOSED")
+                        | (
+                            TradeLedger.closed_at_utc.isnot(None)
+                            & (TradeLedger.closed_at_utc >= reset_ts)
+                        )
+                    )
             return query.order_by(TradeLedger.opened_at_utc.desc()).all()
+
+        if session is not None:
+            return _run_query(session)
 
         with SessionLocal() as db:
-            query = db.query(TradeLedger)
-            if account_type:
-                query = query.filter(TradeLedger.account_type == account_type.upper())
-            return query.order_by(TradeLedger.opened_at_utc.desc()).all()
+            return _run_query(db)
 
-    def generate_csv_report(self, account_type: Optional[str] = None, session: Optional[Any] = None) -> bytes:
+    def generate_csv_report(
+        self,
+        account_type: Optional[str] = None,
+        session: Optional[Any] = None,
+        scope: str = "current",
+    ) -> bytes:
         """Generate CSV performance report with IST timestamps."""
-        trades = self._fetch_trades(account_type, session=session)
+        trades = self._fetch_trades(account_type, session=session, scope=scope)
         output = io.StringIO()
         writer = csv.writer(output)
 
@@ -97,7 +138,7 @@ class ReportExporter:
                 float(t.commission),
                 float(t.swap),
                 float(t.net_pnl),
-                float(t.r_multiple) if t.r_multiple else "",
+                _compute_export_r_multiple(t) if _compute_export_r_multiple(t) is not None else "",
                 t.exit_reason or "",
                 to_ist_str(t.opened_at_utc),
                 to_ist_str(t.closed_at_utc) if t.closed_at_utc else "",
@@ -105,12 +146,17 @@ class ReportExporter:
 
         return output.getvalue().encode("utf-8")
 
-    def generate_excel_report(self, account_type: Optional[str] = None, session: Optional[Any] = None) -> bytes:
+    def generate_excel_report(
+        self,
+        account_type: Optional[str] = None,
+        session: Optional[Any] = None,
+        scope: str = "current",
+    ) -> bytes:
         """Generate styled Excel (.xlsx) workbook with summary metrics."""
-        trades = self._fetch_trades(account_type, session=session)
+        trades = self._fetch_trades(account_type, session=session, scope=scope)
         wb = openpyxl.Workbook()
         ws = wb.active
-        ws.title = "Trade Ledger"
+        ws.title = "TP Portal - Tushar Phalak"
 
         # Headers
         headers = [
@@ -131,24 +177,26 @@ class ReportExporter:
             cell.alignment = Alignment(horizontal="center")
 
         for t in trades:
+            sym = t.symbol or ""
+            r_val = _compute_export_r_multiple(t)
             ws.append([
                 t.id,
                 t.account_type,
                 t.position_id,
-                t.symbol,
+                sym,
                 t.mode,
                 t.direction,
                 t.status,
                 float(t.lots),
-                float(t.entry_price),
-                float(t.exit_price) if t.exit_price else "-",
-                float(t.sl),
-                float(t.tp1),
+                _format_price_for_export(t.entry_price, sym),
+                _format_price_for_export(t.exit_price, sym) or "-",
+                _format_price_for_export(t.sl, sym),
+                _format_price_for_export(t.tp1, sym),
                 float(t.gross_pnl),
                 float(t.commission),
                 float(t.swap),
                 float(t.net_pnl),
-                float(t.r_multiple) if t.r_multiple else "-",
+                r_val if r_val is not None else "-",
                 t.exit_reason or "-",
                 to_ist_str(t.opened_at_utc),
                 to_ist_str(t.closed_at_utc) if t.closed_at_utc else "-",
@@ -163,9 +211,14 @@ class ReportExporter:
         wb.save(output)
         return output.getvalue()
 
-    def generate_pdf_report(self, account_type: Optional[str] = None, session: Optional[Any] = None) -> bytes:
+    def generate_pdf_report(
+        self,
+        account_type: Optional[str] = None,
+        session: Optional[Any] = None,
+        scope: str = "current",
+    ) -> bytes:
         """Generate high-density institutional PDF performance tear-sheet."""
-        trades = self._fetch_trades(account_type, session=session)
+        trades = self._fetch_trades(account_type, session=session, scope=scope)
         buffer = io.BytesIO()
         doc = SimpleDocTemplate(buffer, pagesize=letter, leftMargin=36, rightMargin=36, topMargin=36, bottomMargin=36)
         styles = getSampleStyleSheet()
@@ -180,7 +233,7 @@ class ReportExporter:
             textColor=colors.HexColor("#0f172a"),
             spaceAfter=6,
         )
-        elements.append(Paragraph("XM Global MT5 Performance Tear-Sheet", title_style))
+        elements.append(Paragraph("TP Portal - Tushar Phalak · Performance Tear-Sheet", title_style))
 
         # Subtitle
         sub_style = ParagraphStyle(

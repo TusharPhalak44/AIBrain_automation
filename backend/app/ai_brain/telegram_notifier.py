@@ -6,13 +6,12 @@ in-memory TTL anti-spam deduplication, and non-blocking fire-and-forget delivery
 """
 
 import asyncio
-from datetime import datetime, timezone, timedelta
-from decimal import Decimal
+from datetime import timezone
 import html
 import logging
 import re
 import time
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional
 import httpx
 
 from backend.app.core.clock_sync import now_utc, to_ist_str
@@ -33,6 +32,38 @@ def _escape(text: Any) -> str:
 def _strip_html(text: str) -> str:
     """Strip basic HTML tags for fallback plain text messaging."""
     return re.sub(r"<[^>]*>", "", text)
+
+
+def validate_telegram_chat_id(chat_id: str, bot_username: str = "") -> Optional[str]:
+    """
+    Validate Telegram chat_id before saving or sending.
+    Returns None if valid, or an actionable error message if invalid (e.g. a bot @username).
+    """
+    clean = str(chat_id or "").strip()
+    if not clean:
+        return "Telegram Chat ID cannot be empty."
+
+    clean_bot = str(bot_username or "").strip().lstrip("@").lower()
+    if clean.startswith("@"):
+        handle = clean.lstrip("@").lower()
+        if (clean_bot and handle == clean_bot) or handle.endswith("bot"):
+            bot_ref = f"@{clean_bot or handle}"
+            return (
+                f"Invalid Chat ID '{clean}': Telegram bots cannot send messages to themselves or other bots. "
+                f"Open {bot_ref} in Telegram, tap Start (send /start), then click 'Auto-Detect Chat ID' "
+                f"(or enter your numeric Chat ID, e.g. 123456789, or a group ID like -1001234567890)."
+            )
+    elif not re.fullmatch(r"-?\d+", clean):
+        if clean_bot and clean.lower() == clean_bot:
+            return (
+                f"Invalid Chat ID '{clean}': that is your bot's username, not your personal numeric Chat ID. "
+                f"Send /start to @{clean_bot} in Telegram and click 'Auto-Detect Chat ID'."
+            )
+        return (
+            f"Invalid Chat ID '{clean}': must be a numeric User/Group ID (e.g. 123456789 or -1001234567890) "
+            f"or a public channel @username (not a bot username)."
+        )
+    return None
 
 
 class TelegramNotifier:
@@ -83,7 +114,7 @@ class TelegramNotifier:
     # --------------------------------------------------------------------------
     # Credentials & Configuration Resolver
     # --------------------------------------------------------------------------
-    def get_config(self) -> Dict[str, Any]:
+    def get_config(self, db: Optional[Any] = None) -> Dict[str, Any]:
         """Load current decrypted Telegram credentials and category preference flags."""
         from backend.app.db.session import SessionLocal
         from backend.app.db.models import AppSettings
@@ -104,8 +135,13 @@ class TelegramNotifier:
         }
 
         try:
-            with SessionLocal() as db:
-                st = db.query(AppSettings).filter_by(id=1).first()
+            close_db = False
+            sess = db
+            if sess is None:
+                sess = SessionLocal()
+                close_db = True
+            try:
+                st = sess.query(AppSettings).filter_by(id=1).first()
                 if st:
                     cfg["enabled"] = bool(st.telegram_enabled)
                     if st.telegram_bot_token_enc:
@@ -124,11 +160,66 @@ class TelegramNotifier:
                     cfg["notify_closures"] = bool(st.telegram_notify_closures)
                     cfg["notify_system_alerts"] = bool(st.telegram_notify_system_alerts)
                     cfg["silent_pre_trigger"] = bool(st.telegram_silent_pre_trigger)
+            finally:
+                if close_db:
+                    sess.close()
         except Exception as e:
             logger.debug(f"Could not load AppSettings for Telegram: {e}")
 
         cfg["has_token"] = bool(cfg["bot_token"])
         return cfg
+
+    async def detect_chat_ids(self, token: str) -> Dict[str, Any]:
+        """
+        Inspect Telegram getMe + cached polling chats + getUpdates to detect bot username
+        and real numeric user/group chat IDs that have messaged the bot.
+        """
+        from backend.app.telegram_reports.telegram_bot import telegram_service
+
+        bot_info: Dict[str, Any] = {}
+        detected: Dict[str, Dict[str, Any]] = {}
+
+        # Include chats already captured by the background polling loop
+        for cid, meta in getattr(telegram_service, "recent_chats", {}).items():
+            detected[str(cid)] = dict(meta)
+
+        api_base = (settings.TELEGRAM_API_BASE_URL or "https://api.telegram.org").rstrip("/")
+        proxy_url = (settings.TELEGRAM_PROXY_URL or "").strip() or None
+        client_kwargs: Dict[str, Any] = {"timeout": 10.0}
+        if proxy_url:
+            client_kwargs["proxy"] = proxy_url
+
+        async with httpx.AsyncClient(**client_kwargs) as client:
+            me_res = await client.get(f"{api_base}/bot{token}/getMe")
+            if me_res.status_code == 200:
+                me_json = me_res.json()
+                if me_json.get("ok"):
+                    bot_info = me_json.get("result", {})
+
+            upd_res = await client.get(
+                f"{api_base}/bot{token}/getUpdates",
+                params={"limit": 30},
+            )
+            if upd_res.status_code == 200:
+                upd_json = upd_res.json()
+                if upd_json.get("ok"):
+                    for u in upd_json.get("result", []):
+                        msg = u.get("message") or u.get("channel_post") or u.get("my_chat_member") or {}
+                        chat = msg.get("chat") or {}
+                        cid = chat.get("id")
+                        if cid is not None and not chat.get("is_bot"):
+                            detected[str(cid)] = {
+                                "chat_id": str(cid),
+                                "type": chat.get("type", "private"),
+                                "username": chat.get("username") or "",
+                                "title": chat.get("title") or f"{chat.get('first_name', '')} {chat.get('last_name', '')}".strip() or str(cid),
+                            }
+
+        return {
+            "bot_username": bot_info.get("username") or "",
+            "bot_name": bot_info.get("first_name") or "",
+            "chats": list(detected.values()),
+        }
 
     # --------------------------------------------------------------------------
     # Non-Blocking Low-Level HTTP Dispatcher with Retry and Fallback
@@ -143,7 +234,15 @@ class TelegramNotifier:
         parse_mode: str = "HTML",
     ) -> bool:
         """Send message via Telegram Bot API with 429 rate limit retry and 400 fallback."""
-        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        validation_err = validate_telegram_chat_id(chat_id)
+        if validation_err:
+            self._last_error = validation_err
+            logger.warning(f"Telegram sendMessage aborted before HTTP call: {validation_err}")
+            return False
+
+        api_base = (settings.TELEGRAM_API_BASE_URL or "https://api.telegram.org").rstrip("/")
+        proxy_url = (settings.TELEGRAM_PROXY_URL or "").strip() or None
+        url = f"{api_base}/bot{token}/sendMessage"
         payload: Dict[str, Any] = {
             "chat_id": chat_id,
             "text": text,
@@ -158,7 +257,10 @@ class TelegramNotifier:
         if silent:
             payload["disable_notification"] = True
 
-        client = httpx.AsyncClient(timeout=8.0)
+        client_kwargs: Dict[str, Any] = {"timeout": 8.0}
+        if proxy_url:
+            client_kwargs["proxy"] = proxy_url
+        client = httpx.AsyncClient(**client_kwargs)
         try:
             for attempt in range(2):
                 try:
@@ -193,12 +295,41 @@ class TelegramNotifier:
                         self._last_error = f"HTTP {fallback_res.status_code}: {fallback_res.text}"
                         return False
 
+                    if res.status_code == 403 and "can't send messages to the bot" in res.text.lower():
+                        self._last_error = (
+                            f"Invalid Chat ID '{chat_id}': Telegram bots cannot message themselves or another bot. "
+                            f"Open your bot in Telegram, send /start, then click 'Auto-Detect Chat ID' to bind your numeric Chat ID."
+                        )
+                        logger.warning(f"Telegram 403 bot-to-bot error for chat_id={chat_id}")
+                        return False
+
+                    if res.status_code == 403 and "bot was blocked" in res.text.lower():
+                        self._last_error = (
+                            f"Telegram bot was blocked by user '{chat_id}'. Unblock the bot in Telegram and send /start."
+                        )
+                        return False
+
+                    if res.status_code == 400 and "chat not found" in res.text.lower():
+                        self._last_error = (
+                            f"Chat '{chat_id}' not found. Open your bot in Telegram and send /start first, then click 'Auto-Detect Chat ID'."
+                        )
+                        return False
+
                     self._last_error = f"HTTP {res.status_code}: {res.text}"
                     logger.warning(f"Telegram sendMessage failed [{res.status_code}]: {res.text}")
                     return False
                 except (httpx.TimeoutException, httpx.NetworkError) as net_err:
-                    self._last_error = f"Network error: {str(net_err)}"
-                    logger.warning(f"Telegram network attempt {attempt + 1} error: {net_err}")
+                    err_detail = str(net_err).strip() or repr(net_err)
+                    err_summary = f"{type(net_err).__name__}: {err_detail}"
+                    if "10054" in err_detail or isinstance(net_err, (httpx.ConnectTimeout, httpx.ConnectError)):
+                        self._last_error = (
+                            f"Network error ({err_summary}). Cannot reach {api_base} — "
+                            f"your ISP/network firewall may be blocking api.telegram.org. "
+                            f"Switch network/VPN or configure TELEGRAM_PROXY_URL / TELEGRAM_API_BASE_URL in .env."
+                        )
+                    else:
+                        self._last_error = f"Network error: {err_summary}"
+                    logger.warning(f"Telegram network attempt {attempt + 1} error: {err_summary}")
                     if attempt == 0:
                         await asyncio.sleep(0.5)
                         continue
@@ -975,6 +1106,23 @@ class TelegramNotifier:
         except Exception as e:
             logger.debug(f"Could not compute today scorecard: {e}")
         return res
+
+    async def notify_daily_research_digest(
+        self,
+        html_body: str,
+        date_utc: str,
+        force_send: bool = False,
+    ) -> bool:
+        """Send once-daily AI Strategy Lab digest (proposals tested, passed, rejected, review queue, LLM cost)."""
+        return await self.dispatch_html(
+            html_message=html_body,
+            category="SYSTEM",
+            event_key=f"AI_RESEARCH_DIGEST:{date_utc}",
+            ttl_seconds=82800.0,
+            bypass_dedup=force_send,
+            bypass_category_check=True,
+            force_send=force_send,
+        )
 
 
 # Global singleton instance

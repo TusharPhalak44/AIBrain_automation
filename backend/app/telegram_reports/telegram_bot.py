@@ -1,12 +1,12 @@
 """Official Telegram Bot Service with Contact Onboarding, Trade Cards & Admin Controls."""
 
 import asyncio
-from datetime import datetime, timezone
-import json
+from datetime import datetime
 import logging
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 import httpx
 from backend.app.core.clock_sync import now_utc, to_ist_str
+from backend.app.core.config import settings
 from backend.app.core.crypto_vault import crypto_vault
 
 logger = logging.getLogger(__name__)
@@ -22,6 +22,7 @@ class TelegramService:
         self._task: Optional[asyncio.Task] = None
         self._last_update_id: int = 0
         self.http_client: Optional[httpx.AsyncClient] = None
+        self.recent_chats: Dict[str, Dict[str, Any]] = {}
 
     def _get_bot_config(self) -> Tuple_Config:
         """Fetch active decrypted bot token and admin chat ID from MySQL."""
@@ -35,6 +36,17 @@ class TelegramService:
             token = crypto_vault.decrypt_secret(st.telegram_bot_token_enc)
             return token, st.telegram_admin_chat_id, st.telegram_bot_username
 
+    def _api_url(self, token: str, method: str) -> str:
+        api_base = (settings.TELEGRAM_API_BASE_URL or "https://api.telegram.org").rstrip("/")
+        return f"{api_base}/bot{token}/{method}"
+
+    def _client_kwargs(self, timeout: float) -> Dict[str, Any]:
+        kwargs: Dict[str, Any] = {"timeout": timeout}
+        proxy_url = (settings.TELEGRAM_PROXY_URL or "").strip()
+        if proxy_url:
+            kwargs["proxy"] = proxy_url
+        return kwargs
+
     async def send_message(
         self,
         chat_id: str,
@@ -47,7 +59,7 @@ class TelegramService:
         if not token:
             return False
 
-        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        url = self._api_url(token, "sendMessage")
         payload = {
             "chat_id": chat_id,
             "text": text,
@@ -57,11 +69,11 @@ class TelegramService:
             payload["reply_markup"] = reply_markup
 
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with httpx.AsyncClient(**self._client_kwargs(10.0)) as client:
                 res = await client.post(url, json=payload)
                 return res.status_code == 200
         except Exception as e:
-            logger.warning(f"Failed to send Telegram message to {chat_id}: {e}")
+            logger.warning(f"Failed to send Telegram message to {chat_id}: {type(e).__name__}: {e or repr(e)}")
             return False
 
     async def send_document(
@@ -76,7 +88,7 @@ class TelegramService:
         if not token:
             return False
 
-        url = f"https://api.telegram.org/bot{token}/sendDocument"
+        url = self._api_url(token, "sendDocument")
         data = {"chat_id": chat_id}
         if caption:
             data["caption"] = caption
@@ -85,11 +97,11 @@ class TelegramService:
         files = {"document": (filename, document_bytes)}
 
         try:
-            async with httpx.AsyncClient(timeout=30.0) as client:
+            async with httpx.AsyncClient(**self._client_kwargs(30.0)) as client:
                 res = await client.post(url, data=data, files=files)
                 return res.status_code == 200
         except Exception as e:
-            logger.error(f"Failed to send Telegram document to {chat_id}: {e}")
+            logger.error(f"Failed to send Telegram document to {chat_id}: {type(e).__name__}: {e or repr(e)}")
             return False
 
     async def broadcast_setup_alert(self, setup_data: Dict[str, Any]) -> int:
@@ -175,12 +187,23 @@ class TelegramService:
         text = msg.get("text", "").strip()
         contact = msg.get("contact")
 
+        if chat.get("id") is not None and not msg.get("from", {}).get("is_bot"):
+            self.recent_chats[chat_id] = {
+                "chat_id": chat_id,
+                "type": chat.get("type", "private"),
+                "username": chat.get("username") or "",
+                "title": chat.get("title") or f"{chat.get('first_name', '')} {chat.get('last_name', '')}".strip() or chat_id,
+            }
+
         from backend.app.db.session import SessionLocal
         from backend.app.db.models import TelegramRecipient, AppSettings, TradeLedger
 
         # 1. Handle Contact Verification Button Response
         if contact:
             phone = str(contact.get("phone_number", "")).strip().replace(" ", "").replace("+", "")
+            if len(phone) < 7:
+                logger.warning(f"Ignoring Telegram contact with invalid phone length from chat_id={chat_id}")
+                return
             if session is not None:
                 rec = session.query(TelegramRecipient).filter(
                     TelegramRecipient.phone_number.like(f"%{phone[-10:]}%")
@@ -221,10 +244,10 @@ class TelegramService:
                         )
                         return
 
-        # 2. Handle /start <invite_token>
-        if text.startswith("/start"):
+        # 2. Handle /start <invite_token> or /id
+        if text.startswith("/start") or text.startswith("/id"):
             parts = text.split()
-            if len(parts) > 1:
+            if text.startswith("/start") and len(parts) > 1:
                 token = parts[1].strip()
                 with SessionLocal() as db:
                     rec = db.query(TelegramRecipient).filter_by(invite_token=token).first()
@@ -241,9 +264,23 @@ class TelegramService:
                         )
                         return
 
+            # [SECURITY FIX] Never auto-promote a Telegram chat to ADMIN from /start. Bot usernames are public:
+            # with the admin chat ID blank or invalid (e.g. set to the bot's own @username), ANY stranger who
+            # sent /start became admin and could run /panic_close (flatten all positions) and read P&L.
+            # The operator links the admin chat ID explicitly in Settings ("Auto-Detect Chat ID").
+            auto_linked = False
+
+            link_note = "\n✅ <b>Auto-linked as your Admin Chat ID in TP Portal!</b>" if auto_linked else ""
             await self.send_message(
                 chat_id,
-                "🤖 <b>XM Global MT5 Trading Portal Bot</b>\nAvailable commands:\n• /pnl - Live Account Stats\n• /open - Open Positions\n• /report - Today's Trade Tear-Sheet\n• /panic_close - Emergency Flatten",
+                f"🤖 <b>TP Portal - Tushar Phalak Bot</b>\n"
+                f"🆔 Your Numeric Chat ID: <code>{chat_id}</code>{link_note}\n\n"
+                f"Available commands:\n"
+                f"• /id - Show your numeric Chat ID\n"
+                f"• /pnl - Live Account Stats\n"
+                f"• /open - Open Positions\n"
+                f"• /report - Today's Trade Tear-Sheet\n"
+                f"• /panic_close - Emergency Flatten",
             )
             return
 
@@ -265,19 +302,22 @@ class TelegramService:
         # 4. Two-Way Admin Commands
         if text == "/pnl":
             from backend.app.mt5_bridge.connector import mt5_connector
-            import MetaTrader5 as mt5
+            from backend.app.mt5_bridge.mt5_actor import mt5_actor
 
-            acc_info = mt5.account_info() if mt5_connector.is_connected else None
+            def _get_acc():
+                import MetaTrader5 as mt5
+                return mt5.account_info()
+
+            acc_info = await mt5_actor.run_quote(_get_acc) if mt5_connector.is_connected else None
             if not acc_info:
                 await self.send_message(chat_id, "⚠️ MT5 Terminal is currently <b>DISCONNECTED</b>.")
                 return
 
             with SessionLocal() as db:
-                today_trades = (
-                    db.query(TradeLedger)
-                    .filter(TradeLedger.status == "CLOSED")
-                    .all()
-                )
+                from backend.app.db.epoch_utils import filter_closed_trades_by_epoch
+                st = db.query(AppSettings).filter_by(id=1).first()
+                active_acc = st.active_account_type if st else "DEMO"
+                today_trades = filter_closed_trades_by_epoch(db, account_type=active_acc, scope="current")
                 today_pnl = sum(float(t.net_pnl) for t in today_trades)
 
             pnl_msg = (
@@ -319,6 +359,15 @@ class TelegramService:
         elif text == "/panic_close":
             from backend.app.mt5_bridge.connector import mt5_connector
 
+            # [FIX] HALT automation before flattening so the scheduler cannot immediately re-enter.
+            try:
+                with SessionLocal() as hdb:
+                    st_h = hdb.query(AppSettings).filter_by(id=1).first()
+                    if st_h and st_h.execution_mode != "HALTED":
+                        st_h.execution_mode = "HALTED"
+                        hdb.commit()
+            except Exception as halt_err:
+                logger.warning(f"Could not set HALTED before Telegram panic close: {type(halt_err).__name__}")
             closed_cnt, errs = await mt5_connector.emergency_flatten_all()
             await self.send_message(
                 chat_id,
@@ -334,9 +383,9 @@ class TelegramService:
                 await asyncio.sleep(5)
                 continue
 
-            url = f"https://api.telegram.org/bot{token}/getUpdates"
+            url = self._api_url(token, "getUpdates")
             try:
-                async with httpx.AsyncClient(timeout=15.0) as client:
+                async with httpx.AsyncClient(**self._client_kwargs(15.0)) as client:
                     resp = await client.get(url, params={"offset": self._last_update_id + 1, "timeout": 10})
                     if resp.status_code == 200:
                         data = resp.json()
@@ -344,7 +393,7 @@ class TelegramService:
                             self._last_update_id = update["update_id"]
                             await self.handle_update(update)
             except Exception as e:
-                logger.debug(f"Telegram polling tick error: {e}")
+                logger.debug(f"Telegram polling tick error: {type(e).__name__}: {e or repr(e)}")
 
             await asyncio.sleep(2)
 

@@ -1,15 +1,19 @@
 """Real-Time 1-Second Live WebSocket Broadcaster."""
 
 import asyncio
+from datetime import datetime, timezone
+from decimal import Decimal
 import json
 import logging
 from typing import Set
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from backend.app.core.auth import authenticate_websocket
 from backend.app.core.clock_sync import now_utc, to_ist_str
 from backend.app.core.watchdog import watchdog
 from backend.app.core.risk_engine import risk_engine
 from backend.app.db.session import SessionLocal
-from backend.app.db.models import AppSettings, MT5AccountProfile, TradeLedger
+from backend.app.db.models import AppSettings, MT5AccountProfile, TradeLedger, PnlEpoch
+from backend.app.db.epoch_utils import filter_closed_trades_by_epoch, compute_epoch_kpis
 from backend.app.mt5_bridge.connector import mt5_connector
 
 logger = logging.getLogger(__name__)
@@ -49,14 +53,26 @@ async def get_live_state() -> dict:
     with SessionLocal() as db:
         st = db.query(AppSettings).filter_by(id=1).first()
         active_type = st.active_account_type if st else "DEMO"
-        exec_mode = st.execution_mode if (st and st.execution_mode in ["AUTO", "HALTED"]) else "AUTO"
+        _ea_timeout = int(getattr(st, "ea_heartbeat_timeout_sec", 120) or 120) if st else 120
+        exec_mode = (
+            st.execution_mode
+            if (st and st.execution_mode in ["AUTO", "COPILOT", "MONITOR", "HALTED"])
+            else "MONITOR"
+        )
         profile = db.query(MT5AccountProfile).filter_by(account_type=active_type).first()
 
-        closed_trades = db.query(TradeLedger).filter(
-            TradeLedger.account_type == active_type,
-            TradeLedger.status == "CLOSED",
-        ).all()
+        closed_trades = filter_closed_trades_by_epoch(db, account_type=active_type, scope="current")
         today_net_pnl = sum(float(t.net_pnl) for t in closed_trades)
+        epoch_kpis_raw = compute_epoch_kpis(db, account_type=active_type, scope="current")
+        active_ep = db.query(PnlEpoch).filter(PnlEpoch.ended_at_utc.is_(None)).order_by(PnlEpoch.id.desc()).first()
+        epoch_kpis = {
+            "net_pnl": epoch_kpis_raw["net_pnl"],
+            "win_rate": epoch_kpis_raw["win_rate_pct"],
+            "win_rate_pct": epoch_kpis_raw["win_rate_pct"],
+            "profit_factor": epoch_kpis_raw["profit_factor"],
+            "total_trades": epoch_kpis_raw["total_trades"],
+            "active_epoch_label": active_ep.epoch_label if active_ep else "Epoch 1",
+        }
 
         planned_records = db.query(TradeLedger).filter(
             TradeLedger.account_type == active_type,
@@ -87,7 +103,7 @@ async def get_live_state() -> dict:
     free_margin = 0.0
     leverage = profile.leverage if profile else 1000
     login_id = profile.login_id if profile else None
-    server_name = profile.server_name if profile else "XMGlobal-MT5"
+    server_name = profile.server_name if profile else ""
     algo_trading_enabled = False
     open_positions = []
     pending_orders = []
@@ -206,13 +222,51 @@ async def get_live_state() -> dict:
         risk_state = "DRAWDOWN_BREACH"
 
     from backend.app.ai_brain.scheduler import scheduler
-    pair_schedules = scheduler.pair_schedules if scheduler else {}
+    from backend.app.ai_brain.position_manager import position_manager
+    raw_schedules = scheduler.pair_schedules if scheduler else {}
+    now_dt = now_utc()
+    pair_schedules = {}
+    for sym, sched in raw_schedules.items():
+        if not isinstance(sched, dict):
+            continue
+        item = {}
+        next_utc = sched.get("next_scan_utc")
+        next_sec = sched.get("next_scan_seconds")
+        if isinstance(next_utc, datetime):
+            if next_utc.tzinfo is None:
+                next_utc = next_utc.replace(tzinfo=timezone.utc)
+            next_sec = max(0, int((next_utc - now_dt).total_seconds()))
+        for k, v in sched.items():
+            if isinstance(v, datetime):
+                item[k] = v.isoformat()
+            else:
+                item[k] = v
+        item["next_scan_seconds"] = int(next_sec) if next_sec is not None else int(sched.get("interval_sec", 60))
+        pair_schedules[sym] = item
+
+    # Enrich open_positions with live HWM R, SL Floor Label, and Reversal Watch status
+    for pos in open_positions:
+        tkt = pos.get("ticket")
+        telem = position_manager.get_position_telemetry(tkt) if tkt else {}
+        sl_val = float(pos.get("sl") or 0.0)
+        entry_val = float(pos.get("price_open") or 0.0)
+        is_buy = str(pos.get("type", "")).upper() in ("BUY", "0")
+        default_floor = (
+            "NO SL" if sl_val == 0.0 else (
+                "BE Locked" if ((is_buy and sl_val >= entry_val) or ((not is_buy) and sl_val <= entry_val)) else "Initial SL"
+            )
+        )
+        pos["current_r"] = telem.get("current_r", 0.0)
+        pos["peak_r"] = telem.get("peak_r", 0.0)
+        pos["peak_usd"] = telem.get("peak_usd", max(0.0, float(pos.get("profit") or 0.0)))
+        pos["sl_floor_label"] = telem.get("sl_floor_label", default_floor)
+        pos["reversal_watch"] = telem.get("reversal_watch", "Unprotected" if sl_val == 0.0 else "Trend Intact")
 
     # Merge schedule countdown into quotes
     for sym, q in quotes.items():
         sched = pair_schedules.get(sym, {})
         q["next_scan_sec"] = sched.get("next_scan_seconds", 60)
-        q["ea_heartbeat_ok"] = True
+        q["ea_heartbeat_ok"] = watchdog.ea_heartbeat_ok(sym, timeout_sec=_ea_timeout)
 
     return {
         "type": "LIVE_TICK",
@@ -237,8 +291,10 @@ async def get_live_state() -> dict:
         "leverage": leverage,
         "risk_state": risk_state,
         "today_closed_net_pnl": round(today_net_pnl, 2),
+        "epoch_kpis": epoch_kpis,
         "open_positions_count": len(open_positions),
         "open_positions": open_positions,
+        "planned_trades": planned_trades,
         "pending_orders_count": len(pending_orders),
         "pending_orders": pending_orders,
         "pair_schedules": pair_schedules,
@@ -249,8 +305,11 @@ async def get_live_state() -> dict:
 
 @router.websocket("/ws/live")
 async def websocket_live_feed(websocket: WebSocket):
-    """Client endpoint subscribing to 1-second live telemetry."""
-    await manager.connect(websocket)
+    """Client endpoint subscribing to 1-second live telemetry (Bearer token required)."""
+    authenticated = await authenticate_websocket(websocket)
+    if not authenticated:
+        return
+    manager.active_connections.add(websocket)
     try:
         while True:
             state = await get_live_state()
@@ -261,4 +320,38 @@ async def websocket_live_feed(websocket: WebSocket):
     except Exception as e:
         logger.debug(f"WebSocket client disconnected with exception: {e}")
         manager.disconnect(websocket)
+
+
+async def broadcast_epoch_kpis(db=None, account_type: str = None) -> dict:
+    """Compute current epoch KPIs and broadcast EPOCH_KPI_UPDATE to all WebSocket clients."""
+    close_db = False
+    if db is None:
+        db = SessionLocal()
+        close_db = True
+    try:
+        st = db.query(AppSettings).filter_by(id=1).first()
+        active_type = (account_type or (st.active_account_type if st else "DEMO")).upper()
+        kpis = compute_epoch_kpis(db, account_type=active_type, scope="current")
+        active_ep = db.query(PnlEpoch).filter(PnlEpoch.ended_at_utc.is_(None)).order_by(PnlEpoch.id.desc()).first()
+        payload = {
+            "net_pnl": kpis["net_pnl"],
+            "win_rate": kpis["win_rate_pct"],
+            "win_rate_pct": kpis["win_rate_pct"],
+            "profit_factor": kpis["profit_factor"],
+            "total_trades": kpis["total_trades"],
+            "active_epoch_label": active_ep.epoch_label if active_ep else "Epoch 1",
+        }
+        await manager.broadcast({
+            "type": "EPOCH_KPI_UPDATE",
+            "account_type": active_type,
+            "epoch_kpis": payload,
+            "timestamp_ist": to_ist_str(now_utc()),
+        })
+        return payload
+    except Exception as e:
+        logger.debug(f"broadcast_epoch_kpis note: {e}")
+        return {}
+    finally:
+        if close_db:
+            db.close()
 

@@ -8,7 +8,7 @@ entry blackout 15 minutes before to 15 minutes after releases for affected curre
 from dataclasses import dataclass, asdict
 from datetime import datetime, timedelta, timezone
 import logging
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional
 from sqlalchemy.orm import Session
 from backend.app.core.clock_sync import now_utc, to_ist_str
 from backend.app.db.session import SessionLocal
@@ -250,6 +250,85 @@ class MacroNewsGuard:
             affected_currencies=affected_currencies,
             blackout_reason="No high-impact releases within +/- 15m window.",
         )
+
+    def ingest_historical_events(
+        self,
+        db: Session,
+        events: List[Dict[str, Any]],
+        commit: bool = True,
+    ) -> int:
+        """Persist historical Tier-1 macro news events (idempotent deduplication by time+currency+title)."""
+        import pandas as pd
+
+        inserted = 0
+        for ev in events or []:
+            raw_t = ev.get("event_time_utc")
+            if raw_t is None:
+                continue
+            dt = pd.to_datetime(raw_t, utc=True).to_pydatetime() if isinstance(raw_t, str) else raw_t
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            ccy = str(ev.get("currency", "USD")).strip().upper()[:16]
+            title = str(ev.get("title", "Tier-1 Release")).strip()[:255]
+            impact = str(ev.get("impact", "HIGH")).strip().upper()[:16]
+
+            exists = (
+                db.query(MacroNewsEvent.id)
+                .filter(
+                    MacroNewsEvent.event_time_utc == dt,
+                    MacroNewsEvent.currency == ccy,
+                    MacroNewsEvent.title == title,
+                )
+                .first()
+            )
+            if exists is not None:
+                continue
+            db.add(
+                MacroNewsEvent(
+                    event_time_utc=dt,
+                    currency=ccy,
+                    title=title,
+                    impact=impact,
+                    forecast=str(ev.get("forecast"))[:64] if ev.get("forecast") is not None else None,
+                    previous=str(ev.get("previous"))[:64] if ev.get("previous") is not None else None,
+                    created_at_utc=now_utc(),
+                )
+            )
+            inserted += 1
+        if commit and inserted > 0:
+            db.commit()
+        return inserted
+
+    def load_historical_events(
+        self,
+        db: Session,
+        start_utc: datetime,
+        end_utc: datetime,
+        symbol: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Load stored historical Tier-1 events for backtest/live blackout parity."""
+        s_dt = start_utc if start_utc.tzinfo else start_utc.replace(tzinfo=timezone.utc)
+        e_dt = end_utc if end_utc.tzinfo else end_utc.replace(tzinfo=timezone.utc)
+        q = db.query(MacroNewsEvent).filter(
+            MacroNewsEvent.event_time_utc >= s_dt - timedelta(minutes=self.blackout_window_min),
+            MacroNewsEvent.event_time_utc <= e_dt + timedelta(minutes=self.blackout_window_min),
+        )
+        if symbol:
+            affected = self.parse_affected_currencies(symbol)
+            q = q.filter(MacroNewsEvent.currency.in_(affected))
+        rows = q.order_by(MacroNewsEvent.event_time_utc.asc()).all()
+        return [
+            {
+                "id": r.id,
+                "event_time_utc": r.event_time_utc if r.event_time_utc.tzinfo else r.event_time_utc.replace(tzinfo=timezone.utc),
+                "currency": (r.currency or "USD").upper(),
+                "title": r.title,
+                "impact": (r.impact or "HIGH").upper(),
+                "forecast": r.forecast,
+                "previous": r.previous,
+            }
+            for r in rows
+        ]
 
 
 news_guard = MacroNewsGuard(blackout_window_min=15)

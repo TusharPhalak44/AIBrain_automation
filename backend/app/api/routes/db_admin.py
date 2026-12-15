@@ -1,15 +1,16 @@
 """MySQL Database Administration, Remote Hosting, Migration & SQL Dump Hub."""
 
-from datetime import datetime, timezone
+from datetime import datetime
 from decimal import Decimal
 import io
 import json
 import logging
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import create_engine, text, inspect
+from sqlalchemy.engine import URL
 from sqlalchemy.schema import CreateTable
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -31,8 +32,14 @@ from backend.app.db.models import (
     MacroNewsEvent,
     GeminiModelRateCard,
     GeminiUsageLedger,
+    PairPatternMemory,
+    SavedStrategy,
+    PnlEpoch,
+    SystemSetting,
+    TradePlan,
+    TradeAutopsy,
 )
-from backend.app.db.session import engine as local_engine, get_db
+from backend.app.db.session import engine as local_engine, get_db, SessionLocal
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +91,12 @@ def get_db_status(db: Session = Depends(get_db)):
         ("macro_news_events", MacroNewsEvent),
         ("gemini_model_rate_cards", GeminiModelRateCard),
         ("gemini_usage_ledger", GeminiUsageLedger),
+        ("pair_pattern_memory", PairPatternMemory),
+        ("saved_strategies", SavedStrategy),
+        ("pnl_epochs", PnlEpoch),
+        ("system_settings", SystemSetting),
+        ("trade_plans", TradePlan),
+        ("trade_autopsies", TradeAutopsy),
     ]
 
     for tbl_name, model_cls in model_list:
@@ -97,11 +110,12 @@ def get_db_status(db: Session = Depends(get_db)):
     # Spool health check
     spool_status = {"spool_active": False, "spool_rows": 0, "status": "HEALTHY"}
     try:
-        from backend.app.db.spool import offline_spool
+        from backend.app.core.watchdog import watchdog
+        pending_rows = len(watchdog.get_spooled_records())
         spool_status = {
             "spool_active": True,
-            "spool_rows": offline_spool.pending_count(),
-            "status": "CLEAR" if offline_spool.pending_count() == 0 else "DRAINING",
+            "spool_rows": pending_rows,
+            "status": "CLEAR" if pending_rows == 0 else "DRAINING",
         }
     except Exception:
         pass
@@ -149,7 +163,15 @@ def test_remote_mysql_connection(payload: DbConnectionPayload):
         finally:
             db.close()
 
-    uri = f"mysql+pymysql://{user}:{pwd}@{host}:{port}/{db_name}?charset=utf8mb4"
+    uri = URL.create(
+        drivername="mysql+pymysql",
+        username=user,
+        password=pwd or None,
+        host=host,
+        port=port,
+        database=db_name,
+        query={"charset": "utf8mb4"},
+    ).render_as_string(hide_password=False)
 
     try:
         t0 = time.perf_counter()
@@ -194,7 +216,15 @@ def apply_remote_mysql_connection(payload: DbConnectionPayload, db: Session = De
     if not pwd and st and st.remote_db_pass_enc:
         pwd = crypto_vault.decrypt_secret(st.remote_db_pass_enc) or ""
 
-    remote_uri = f"mysql+pymysql://{user}:{pwd}@{host}:{port}/{db_name}?charset=utf8mb4"
+    remote_uri = URL.create(
+        drivername="mysql+pymysql",
+        username=user,
+        password=pwd or None,
+        host=host,
+        port=port,
+        database=db_name,
+        query={"charset": "utf8mb4"},
+    ).render_as_string(hide_password=False)
 
     try:
         remote_eng = create_engine(remote_uri, pool_pre_ping=True, connect_args={"connect_timeout": 10})
@@ -318,6 +348,12 @@ def export_sql_dump(include_history: bool = False, db: Session = Depends(get_db)
         ("macro_news_events", MacroNewsEvent),
         ("gemini_model_rate_cards", GeminiModelRateCard),
         ("gemini_usage_ledger", GeminiUsageLedger),
+        ("pair_pattern_memory", PairPatternMemory),
+        ("saved_strategies", SavedStrategy),
+        ("pnl_epochs", PnlEpoch),
+        ("system_settings", SystemSetting),
+        ("trade_plans", TradePlan),
+        ("trade_autopsies", TradeAutopsy),
     ]
 
     for tbl_name, model_cls in model_list:
@@ -354,10 +390,10 @@ def export_sql_dump(include_history: bool = False, db: Session = Depends(get_db)
                 val = getattr(r, col)
                 if val is None:
                     vals.append("NULL")
-                elif isinstance(val, (int, float, Decimal)):
-                    vals.append(str(val))
                 elif isinstance(val, bool):
                     vals.append("1" if val else "0")
+                elif isinstance(val, (int, float, Decimal)):
+                    vals.append(str(val))
                 elif isinstance(val, datetime):
                     vals.append(f"'{val.strftime('%Y-%m-%d %H:%M:%S')}'")
                 else:

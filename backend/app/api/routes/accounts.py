@@ -1,6 +1,5 @@
 """MT5 Account Profiles & Safe Demo/Live Switching Routes."""
 
-from decimal import Decimal
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException
@@ -10,7 +9,7 @@ from backend.app.core.clock_sync import now_utc, to_ist_str
 from backend.app.core.crypto_vault import crypto_vault
 from backend.app.db.models import MT5AccountProfile
 from backend.app.db.session import get_db
-from backend.app.mt5_bridge.connector import mt5_connector, resolve_terminal_path, CANDIDATE_PATHS
+from backend.app.mt5_bridge.connector import mt5_connector, live_challenge_manager, CANDIDATE_PATHS
 
 router = APIRouter(prefix="/accounts", tags=["Account Profiles"])
 
@@ -36,7 +35,7 @@ class ConnectRequestSchema(BaseModel):
 class SwitchProfileSchema(BaseModel):
     target_account_type: str = Field(..., description="DEMO or LIVE")
     action_on_positions: str = Field("KEEP_EA_PROTECTED", description="KEEP_EA_PROTECTED or FLATTEN_FIRST")
-    confirm_token: Optional[str] = Field(None, description="Required for LIVE: 'CONFIRM_LIVE_TRADING'")
+    confirm_token: Optional[str] = Field(None, description="Required for LIVE: 'LIVE <challenge_code>' from POST /api/accounts/live-challenge")
 
 
 def _serialize_profile(p: MT5AccountProfile) -> Dict[str, Any]:
@@ -126,7 +125,7 @@ async def connect_mt5(payload: Optional[ConnectRequestSchema] = None, db: Sessio
     if not p:
         p = MT5AccountProfile(
             account_type=acc_type,
-            server_name="XMGlobal-MT5",
+            server_name="",
             terminal_path=r"C:\Program Files\XM Global MT5\terminal64.exe",
         )
         db.add(p)
@@ -160,6 +159,7 @@ async def connect_mt5(payload: Optional[ConnectRequestSchema] = None, db: Sessio
             detail={"error": "CONNECT_FAILED", "message": msg},
         )
 
+    db.refresh(p)
     return {
         "status": "SUCCESS",
         "message": msg,
@@ -200,6 +200,12 @@ async def sync_symbols():
     return {"status": "SUCCESS", "pairs": res}
 
 
+@router.post("/live-challenge")
+def issue_live_challenge():
+    """Issue a single-use, 60-second server challenge code required to switch to LIVE trading."""
+    return live_challenge_manager.issue_challenge(ttl_seconds=60)
+
+
 @router.post("/switch")
 async def switch_profile(payload: SwitchProfileSchema):
     """Execute guarded transition between DEMO and LIVE trading profiles."""
@@ -226,7 +232,7 @@ def update_profile(account_type: str, payload: ProfileUpdateSchema, db: Session 
         # Create profile row if missing
         p = MT5AccountProfile(
             account_type=acc_type,
-            server_name="XMGlobal-MT5",
+            server_name="",
             terminal_path=r"C:\Program Files\XM Global MT5\terminal64.exe",
         )
         db.add(p)
