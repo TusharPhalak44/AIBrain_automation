@@ -19,6 +19,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
+from backend.app.core.auth import ensure_api_auth_token
 from sqlalchemy.orm import sessionmaker
 
 from backend.app.api.server import create_app
@@ -148,7 +149,7 @@ def ai_client(test_engine):
             db.close()
 
     test_app.dependency_overrides[get_db] = _override_get_db
-    with TestClient(test_app) as client:
+    with TestClient(test_app, headers={"Authorization": f"Bearer {ensure_api_auth_token()}"}) as client:
         yield client
     test_app.dependency_overrides.clear()
 
@@ -337,6 +338,7 @@ async def test_execution_mode_routing(db_session, mock_ohlcv_timeframes):
 
     # 3. COPILOT Mode: Stage PLANNED setup and 1-click approve
     st.execution_mode = "COPILOT"
+    db_session.query(TradeLedger).filter_by(symbol="GOLD#", status="PLANNED").delete(synchronize_session=False)
     db_session.commit()
 
     # Simulate staging a copilot setup directly
@@ -373,22 +375,29 @@ async def test_execution_mode_routing(db_session, mock_ohlcv_timeframes):
     )
 
     # Verify PLANNED row exists
-    staged = db_session.query(TradeLedger).filter_by(symbol="GOLD#", status="PLANNED").first()
+    staged = (
+        db_session.query(TradeLedger)
+        .filter_by(symbol="GOLD#", status="PLANNED")
+        .order_by(TradeLedger.id.desc())
+        .first()
+    )
     assert staged is not None
     assert staged.lots == Decimal("0.0500")
     assert staged.magic_number == 1001
 
-    # Approve Copilot setup via scheduler
+    # Approve Copilot setup via scheduler (enable paper_trading_enabled since MT5 is offline in unit test)
+    st.paper_trading_enabled = True
+    db_session.commit()
     ok, msg = await test_sched.approve_copilot_setup(staged.id, db=db_session)
     assert ok is True
     assert "Successfully executed Copilot trade" in msg
 
-    # Verify transition to OPEN
+    # Verify transition to OPEN (PAPER account when MT5 offline)
     db_session.refresh(staged)
     assert staged.status == "OPEN"
     assert staged.position_id > 0
 
-    # 4. AUTO Mode: Direct broker dispatch
+    # 4. AUTO Mode: Direct broker dispatch (PAPER when MT5 offline)
     st.execution_mode = "AUTO"
     db_session.commit()
 
@@ -408,6 +417,8 @@ async def test_execution_mode_routing(db_session, mock_ohlcv_timeframes):
     )
 
     auto_trade = db_session.query(TradeLedger).filter_by(symbol="GOLD#", magic_number=2001, status="OPEN").first()
+    st.paper_trading_enabled = False
+    db_session.commit()
     assert auto_trade is not None
     assert auto_trade.mode == "SWING"
     assert auto_trade.sl == Decimal("2635.000000")
@@ -452,8 +463,10 @@ def test_ai_brain_rest_routes(ai_client):
     assert post_news_res.status_code == 200
     assert post_news_res.json()["status"] == "CREATED"
 
-    # 4. POST /api/ai/scan/GOLD#
-    scan_res = ai_client.post("/api/ai/scan/GOLD#")
+    # 4. POST /api/ai/scan/GOLD# (mock weekday market-open so test is deterministic on weekends)
+    from unittest.mock import patch as _patch
+    with _patch("backend.app.ai_brain.scheduler.is_symbol_trading_open", return_value=True):
+        scan_res = ai_client.post("/api/ai/scan/GOLD#")
     assert scan_res.status_code == 200
     scan_data = scan_res.json()
     assert scan_data["symbol"] in ("GOLD#", "GOLD")

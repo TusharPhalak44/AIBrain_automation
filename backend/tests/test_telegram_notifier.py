@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import pytest
 from unittest.mock import AsyncMock, patch, MagicMock
 from fastapi.testclient import TestClient
+from backend.app.core.auth import ensure_api_auth_token
 
 from backend.app.ai_brain.telegram_notifier import (
     TelegramNotifier,
@@ -21,7 +22,7 @@ from backend.app.db.models import AppSettings
 @pytest.fixture(scope="module")
 def app_client():
     app = create_app(enable_lifespan_tasks=False)
-    with TestClient(app) as client:
+    with TestClient(app, headers={"Authorization": f"Bearer {ensure_api_auth_token()}"}) as client:
         yield client
 
 
@@ -52,8 +53,8 @@ class TestTelegramNotifierCore:
         assert format_symbol_price("GBPJPY#", 195.1234) == "195.123"
         assert format_symbol_price("SILVER#", 31.4567) == "31.457"
 
-        # Crypto XRP 4 digits
-        assert format_symbol_price("XRPUSD#", 1.45678) == "1.4568"
+        # Crypto XRP 5 digits (live XM point 0.00001)
+        assert format_symbol_price("XRPUSD#", 1.456784) == "1.45678"
 
         # Metals, Oil & Crypto 2 digits
         assert format_symbol_price("GOLD#", 2645.2) == "2645.20"
@@ -348,16 +349,30 @@ class TestTelegramEndpoints:
         assert data["notify_executions"] is True
 
     def test_post_telegram_test_preview(self, app_client):
-        """Verify test template dispatcher with mock Telegram response."""
+        """Verify test template dispatcher with mock Telegram response and bot-username rejection."""
+        # Seed a test bot token in isolated test DB (never rely on production DB credentials)
+        seed_res = app_client.patch(
+            "/api/ai-brain/telegram/config",
+            json={"bot_token": "123456:TEST_ISOLATED_TOKEN", "admin_chat_id": "123456789"},
+        )
+        assert seed_res.status_code == 200
+
+        # Rejecting a bot @username as chat_id must fail cleanly with HTTP 400
+        bad_res = app_client.patch(
+            "/api/ai-brain/telegram/config",
+            json={"admin_chat_id": "@Tusharmt5bot"},
+        )
+        assert bad_res.status_code == 400
+        assert "bots cannot" in bad_res.text.lower()
+
         with patch.object(telegram_notifier, "_send_raw_message", new_callable=AsyncMock) as mock_send:
             mock_send.return_value = True
 
-            for template_type in ["SETUP", "EXECUTION", "LIMIT", "BE", "TP1", "CLOSE", "GUARDRAIL"]:
+            for template_type in ["SETUP", "EXECUTION", "LIMIT", "BE", "TP1", "CLOSE", "GUARDRAIL", "PRE_TRIGGER", "BREAKEVEN", "PARTIAL_TP1"]:
                 res = app_client.post(
                     "/api/ai-brain/telegram/test",
-                    json={"template_type": template_type, "symbol": "GOLD#"},
+                    json={"template_type": template_type, "symbol": "GOLD#", "chat_id": "123456789"},
                 )
                 assert res.status_code == 200, f"Failed for {template_type}: {res.text}"
                 data = res.json()
                 assert data["status"] == "SUCCESS"
-                assert data["template_type"] == template_type

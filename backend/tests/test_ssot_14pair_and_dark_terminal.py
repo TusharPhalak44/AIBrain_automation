@@ -3,6 +3,7 @@
 from datetime import datetime, timezone
 import pytest
 from fastapi.testclient import TestClient
+from backend.app.core.auth import ensure_api_auth_token
 
 from backend.app.api.server import app
 from backend.app.core.instruments import (
@@ -19,7 +20,7 @@ from backend.app.strategy_lab.xm_fee_model import xm_fee_engine
 
 @pytest.fixture
 def client():
-    return TestClient(app)
+    return TestClient(app, headers={"Authorization": f"Bearer {ensure_api_auth_token()}"})
 
 
 def test_ssot_14pair_universe_specifications():
@@ -65,7 +66,7 @@ def test_ssot_14pair_universe_specifications():
     assert INSTRUMENT_UNIVERSE["BTCUSD#"].digits == 2
     assert INSTRUMENT_UNIVERSE["ETHUSD#"].digits == 2
     assert INSTRUMENT_UNIVERSE["SOLUSD#"].digits == 2
-    assert INSTRUMENT_UNIVERSE["XRPUSD#"].digits == 4
+    assert INSTRUMENT_UNIVERSE["XRPUSD#"].digits == 5
 
 
 def test_symbol_price_formatting_precision():
@@ -76,7 +77,7 @@ def test_symbol_price_formatting_precision():
     assert format_symbol_price("SILVER#", 31.4567) == "31.457"
     assert format_symbol_price("OILCash#", 71.4) == "71.40"
     assert format_symbol_price("BTCUSD#", 94520.1) == "94520.10"
-    assert format_symbol_price("XRPUSD#", 0.61452) == "0.6145"
+    assert format_symbol_price("XRPUSD#", 0.614523) == "0.61452"
 
 
 def test_weekend_trading_hours_gating():

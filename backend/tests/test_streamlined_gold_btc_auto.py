@@ -13,6 +13,7 @@ from decimal import Decimal
 import json
 import pytest
 from fastapi.testclient import TestClient
+from backend.app.core.auth import ensure_api_auth_token
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
@@ -73,7 +74,7 @@ def api_client(test_engine):
             db.close()
 
     test_app.dependency_overrides[get_db] = _override_get_db
-    with TestClient(test_app) as client:
+    with TestClient(test_app, headers={"Authorization": f"Bearer {ensure_api_auth_token()}"}) as client:
         yield client
     test_app.dependency_overrides.clear()
 
@@ -105,9 +106,9 @@ def test_strict_2pair_focus_and_strategy_unbind(db_session):
     assert gold_bot.scalp_strategy_id in (None, 1)
     assert gold_bot.swing_strategy_id in (None, 3)
 
-    # AppSettings execution mode should be AUTO
+    # AppSettings execution mode should be one of the 4 valid V3 modes
     st = db_session.query(AppSettings).filter_by(id=1).first()
-    assert st.execution_mode in ("AUTO", "HALTED")
+    assert st.execution_mode in ("AUTO", "COPILOT", "MONITOR", "HALTED")
 
 
 # -----------------------------------------------------------------------------
@@ -118,6 +119,10 @@ async def test_auto_market_and_pending_limit_execution(db_session):
     """Verify autonomous execution: direct market order vs anti-chase drift limit order."""
     bind_eng = db_session.get_bind()
     sched = LiveIntervalScheduler(session_factory=sessionmaker(bind=bind_eng))
+    st = db_session.query(AppSettings).filter_by(id=1).first()
+    if st:
+        st.paper_trading_enabled = True
+        db_session.commit()
 
     # Fake report for GOLD# BUY
     rep = GeminiAnalysisReport(
@@ -208,6 +213,9 @@ async def test_auto_market_and_pending_limit_execution(db_session):
     assert trade_limit is not None
     assert trade_limit.status == "PENDING"
     assert trade_limit.entry_order_type == "LIMIT"
+    if st:
+        st.paper_trading_enabled = False
+        db_session.commit()
 
 
 # -----------------------------------------------------------------------------
@@ -219,13 +227,32 @@ def test_headless_shadow_validator_gate_and_pruning(db_session):
 
     # Seed 10 historical closed trades on GOLD#: 7 wins, 3 losses
     ref_time = now_utc()
+    # Create 22 closed trades on GOLD# (18 wins outside news, 4 SL_HIT losses during Tier-1 news)
+    # Updated in V4 Phase 1.4: legacy circular `replay_shadow_validation` was replaced by the
+    # single non-circular RuleEngine validator requiring real feature matches & >= 20 unique trades.
+    from backend.app.db.models import MacroNewsEvent
+    db_session.query(TradeLedger).filter_by(symbol="GOLD#").delete()
+    db_session.query(MacroNewsEvent).filter(MacroNewsEvent.title == "TEST_NFP_SHADOW").delete()
+    db_session.commit()
+
     created_trades = []
-    for i in range(10):
-        is_win = i < 7
-        pnl = Decimal("150.00") if is_win else Decimal("-100.00")
-        r_mult = Decimal("1.50") if is_win else Decimal("-1.00")
-        reason = "TP_HIT" if is_win else "SL_HIT"
+    for i in range(22):
+        is_loss = i in (2, 7, 13, 19)  # spread across IS and OOS
+        pnl = Decimal("-100.00") if is_loss else Decimal("150.00")
+        r_mult = Decimal("-1.00") if is_loss else Decimal("1.50")
+        reason = "SL_HIT" if is_loss else "TP_HIT"
         direction = "BUY" if i % 2 == 0 else "SELL"
+        opened_at = ref_time - timedelta(hours=(25 - i) * 6)
+        closed_at = opened_at + timedelta(hours=1)
+        if is_loss:
+            db_session.add(
+                MacroNewsEvent(
+                    event_time_utc=opened_at + timedelta(minutes=5),
+                    currency="USD",
+                    title="TEST_NFP_SHADOW",
+                    impact="HIGH",
+                )
+            )
         t = TradeLedger(
             account_type="DEMO",
             position_id=88000 + i,
@@ -239,27 +266,28 @@ def test_headless_shadow_validator_gate_and_pruning(db_session):
             initial_lots=Decimal("0.05"),
             entry_price=Decimal("2650.00"),
             sl=Decimal("2640.00"),
+            initial_sl=Decimal("2640.00"),
             tp1=Decimal("2665.00"),
             tp2=Decimal("2680.00"),
             gross_pnl=pnl,
             net_pnl=pnl,
             r_multiple=r_mult,
             exit_reason=reason,
-            opened_at_utc=ref_time - timedelta(hours=i * 2 + 1),
-            closed_at_utc=ref_time - timedelta(hours=i * 2),
+            opened_at_utc=opened_at,
+            closed_at_utc=closed_at,
         )
         db_session.add(t)
         created_trades.append(t)
     db_session.commit()
 
-    # Case A: Valid rule that filters only origin loss (0% winners cut, improves PF)
+    # Case A: Valid structured rule blocking only Tier-1 news losses (100% winners preserved, improves PF & OOS)
     loss_trade = [t for t in created_trades if t.net_pnl < 0][0]
     rule_valid = LearnedPairRule(
         rule_code=f"RULE_TEST_VALID_{loss_trade.id}",
         symbol="GOLD#",
         mode="SCALP",
         status="CANDIDATE",
-        condition_json=json.dumps({"filter_action": f"BLOCK_{loss_trade.direction}", "indicator": "news_guard"}),
+        condition_json=json.dumps({"field": "minutes_to_news", "op": "<=", "value": 15.0}),
         action_json=json.dumps({"action": "BLOCK", "reason": "Avoid news spike"}),
         origin_loss_ids_json=json.dumps([loss_trade.id]),
         backtest_net_improvement_pct=Decimal("0.00"),
@@ -267,7 +295,7 @@ def test_headless_shadow_validator_gate_and_pruning(db_session):
     db_session.add(rule_valid)
     db_session.commit()
 
-    promoted, imp_pct, reason = learner.replay_shadow_validation(rule_valid, db_session)
+    promoted, imp_pct, reason = learner.replay_shadow_validation(rule_valid, db_session, include_backtest_trades=False)
     assert promoted is True
     assert rule_valid.winners_preserved_pct >= Decimal("85.00")
     assert rule_valid.profit_factor_after >= rule_valid.profit_factor_before
@@ -279,21 +307,21 @@ def test_headless_shadow_validator_gate_and_pruning(db_session):
     ).delete(synchronize_session=False)
     db_session.commit()
 
-    # Case B: Overfitted rule that cuts > 15% of winners (indiscriminate block)
+    # Case B: Overfitted structured rule that cuts 100% of winners (exceeds 15% tolerance gate)
     rule_overfitted = LearnedPairRule(
         rule_code="RULE_TEST_OVERFITTED_001",
         symbol="GOLD#",
         mode="SCALP",
         status="CANDIDATE",
-        condition_json=json.dumps({"filter_action": "BLOCK_ALL", "indiscriminate_block": True}),
-        action_json=json.dumps({"action": "BLOCK"}),
+        condition_json=json.dumps({"field": "spread_pct_of_sl", "op": ">=", "value": 0.0}),
+        action_json=json.dumps({"action": "BLOCK", "reason": "Overly broad filter"}),
         origin_loss_ids_json=json.dumps([]),
         backtest_net_improvement_pct=Decimal("0.00"),
     )
     db_session.add(rule_overfitted)
     db_session.commit()
 
-    promoted_bad, _, bad_reason = learner.replay_shadow_validation(rule_overfitted, db_session)
+    promoted_bad, _, bad_reason = learner.replay_shadow_validation(rule_overfitted, db_session, include_backtest_trades=False)
     assert promoted_bad is False
     assert "cuts" in bad_reason or "overfitted" in bad_reason.lower() or rule_overfitted.winners_preserved_pct < Decimal("85.00")
 

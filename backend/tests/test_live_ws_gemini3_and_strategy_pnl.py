@@ -3,6 +3,7 @@
 import pytest
 from decimal import Decimal
 from fastapi.testclient import TestClient
+from backend.app.core.auth import ensure_api_auth_token
 import pandas as pd
 from backend.app.api.server import create_app
 from backend.app.db.session import SessionLocal
@@ -13,7 +14,7 @@ from backend.app.strategy_lab.backtester import backtester
 @pytest.fixture(scope="module")
 def client():
     app = create_app(enable_lifespan_tasks=False)
-    with TestClient(app) as test_client:
+    with TestClient(app, headers={"Authorization": f"Bearer {ensure_api_auth_token()}"}) as test_client:
         yield test_client
 
 

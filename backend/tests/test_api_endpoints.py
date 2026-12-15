@@ -2,6 +2,7 @@
 
 import pytest
 from fastapi.testclient import TestClient
+from backend.app.core.auth import ensure_api_auth_token
 from sqlalchemy.orm import sessionmaker
 from backend.app.api.server import create_app
 from backend.app.db.session import get_db
@@ -21,7 +22,7 @@ def client(test_engine):
             db.close()
 
     test_app.dependency_overrides[get_db] = _override_get_db
-    with TestClient(test_app) as test_client:
+    with TestClient(test_app, headers={"Authorization": f"Bearer {ensure_api_auth_token()}"}) as test_client:
         yield test_client
     test_app.dependency_overrides.clear()
 
@@ -73,7 +74,7 @@ def test_accounts_endpoints(client):
     # Safe switch to LIVE without confirm token should return 400
     switch_res = client.post("/api/accounts/switch", json={"target_account_type": "LIVE"})
     assert switch_res.status_code == 400
-    assert switch_res.json()["detail"]["error"] == "CONFIRM_TOKEN_REQUIRED"
+    assert switch_res.json()["detail"]["error"] == "LIVE_CHALLENGE_REQUIRED"
 
 
 def test_pairs_endpoints(client):

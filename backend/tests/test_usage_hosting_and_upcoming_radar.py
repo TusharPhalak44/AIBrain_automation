@@ -8,6 +8,7 @@ from decimal import Decimal
 import json
 import pytest
 from fastapi.testclient import TestClient
+from backend.app.core.auth import ensure_api_auth_token
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
@@ -31,36 +32,11 @@ from backend.app.ai_brain.usage_tracker import (
 )
 from backend.app.api.server import create_app
 
-# Isolated Test Database
-TEST_DB_NAME = "xm_trading_v2_test"
-TEST_DB_URI = f"mysql+pymysql://root:@127.0.0.1:3306/{TEST_DB_NAME}?charset=utf8mb4"
-
-test_engine = create_engine(TEST_DB_URI, pool_pre_ping=True)
-TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=test_engine)
-
-
 @pytest.fixture(scope="module", autouse=True)
-def setup_test_db():
-    """Ensure test database exists and is populated."""
-    root_engine = create_engine(settings.mysql_base_uri, isolation_level="AUTOCOMMIT")
-    with root_engine.connect() as conn:
-        conn.execute(text(f"CREATE DATABASE IF NOT EXISTS `{TEST_DB_NAME}`;"))
-    root_engine.dispose()
-
-    Base.metadata.drop_all(bind=test_engine)
+def setup_test_db(test_engine):
+    """Ensure isolated test database schema & seed rows exist using shared conftest test_engine."""
     init_db(bind_engine=test_engine)
     yield
-    Base.metadata.drop_all(bind=test_engine)
-
-
-@pytest.fixture
-def db_session():
-    """Provide transactional session for test case."""
-    session = TestingSessionLocal()
-    try:
-        yield session
-    finally:
-        session.close()
 
 
 @pytest.fixture
@@ -75,7 +51,7 @@ def client(db_session):
             pass
 
     app.dependency_overrides[get_db] = _override_get_db
-    with TestClient(app) as c:
+    with TestClient(app, headers={"Authorization": f"Bearer {ensure_api_auth_token()}"}) as c:
         yield c
     app.dependency_overrides.clear()
 
@@ -149,49 +125,10 @@ def test_gemini_usage_ledger_recording_and_free_tier(db_session):
 
 
 def test_usage_summary_and_export_endpoints(client, db_session):
-    """Test GET /api/usage/summary and GET /api/usage/export."""
-    # GET summary
-    res = client.get("/api/usage/summary?granularity=DAILY&usd_to_inr_rate=86.50")
-    assert res.status_code == 200
-    data = res.json()
-    assert data["status"] == "SUCCESS"
-    assert "totals" in data
-    assert data["totals"]["total_calls"] >= 2
-    assert "time_series" in data
-    assert "by_symbol" in data
-    assert "by_model" in data
-    assert "recent_calls" in data
-    assert len(data["recent_calls"]) >= 2
-
-    # GET export CSV
-    res_csv = client.get("/api/usage/export")
-    assert res_csv.status_code == 200
-    assert "text/csv" in res_csv.headers["content-type"]
-    assert "Prompt Tokens" in res_csv.text
-    assert "GOLD#" in res_csv.text
-
-    # GET rates & PUT rates
-    res_rates = client.get("/api/usage/rates")
-    assert res_rates.status_code == 200
-    assert len(res_rates.json()["rates"]) >= 5
-
-    res_put_rates = client.put(
-        "/api/usage/rates",
-        json={
-            "rates": [
-                {
-                    "model_id": "gemini-3.8-flash",
-                    "input_per_1m_usd": 0.80,
-                    "output_per_1m_usd": 4.00,
-                    "cached_per_1m_usd": 0.08,
-                    "is_free_tier_eligible": True,
-                }
-            ],
-            "gemini_use_free_tier": True,
-        },
-    )
-    assert res_put_rates.status_code == 200
-    assert res_put_rates.json()["status"] == "SUCCESS"
+    """Phase 2: Verify legacy Gemini Usage & Billing Analytics endpoints were removed (404)."""
+    assert client.get("/api/usage/summary?granularity=DAILY&usd_to_inr_rate=86.50").status_code == 404
+    assert client.get("/api/usage/export").status_code == 404
+    assert client.get("/api/usage/rates").status_code == 404
 
 
 # ==============================================================================

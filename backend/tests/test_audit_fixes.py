@@ -17,6 +17,7 @@ from decimal import Decimal
 import json
 import pytest
 from fastapi.testclient import TestClient
+from backend.app.core.auth import ensure_api_auth_token
 
 from backend.app.core.clock_sync import now_utc, broker_epoch_to_utc, to_ist_str
 from backend.app.core.risk_engine import risk_engine
@@ -284,9 +285,14 @@ def test_correlation_group_caps(db_session):
     assert "FX_CORRELATION_LIMIT" in msg_aud_buy
     assert "USD" in msg_aud_buy
 
-    # But SELL AUDUSD# (Long USD) is allowed
-    ok_aud_sell, _ = scheduler._check_portfolio_and_correlation_caps("AUDUSD#", "SELL", 0.50, db_session)
-    assert ok_aud_sell is True
+    # SELL AUDUSD# (Long USD) is now also blocked by BLOCK_CURRENCY_CONFLICT (self-hedging USD)
+    ok_aud_sell, msg_aud_sell = scheduler._check_portfolio_and_correlation_caps("AUDUSD#", "SELL", 0.50, db_session)
+    assert ok_aud_sell is False
+    assert "BLOCK_CURRENCY_CONFLICT" in msg_aud_sell
+
+    # Non-conflicting asset (e.g. OILCash# BUY) is allowed
+    ok_oil, _ = scheduler._check_portfolio_and_correlation_caps("OILCash#", "BUY", 0.50, db_session)
+    assert ok_oil is True
 
 
 def test_daily_drawdown_circuit_breaker(db_session):
@@ -296,9 +302,15 @@ def test_daily_drawdown_circuit_breaker(db_session):
     scheduler.circuit_breaker_reason = None
 
     now = now_utc()
-    today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    today_start = now - timedelta(minutes=30)
 
-    # Clean today's closed trades
+    # Clean today's closed trades and align epoch start to today_start for deterministic DD evaluation
+    from backend.app.db.models import SystemSetting
+    ts_row = db_session.query(SystemSetting).filter_by(key="pnl_reset_timestamp_utc").first()
+    if ts_row:
+        ts_row.value = today_start.isoformat()
+    else:
+        db_session.add(SystemSetting(key="pnl_reset_timestamp_utc", value=today_start.isoformat()))
     db_session.query(TradeLedger).filter(
         TradeLedger.status == "CLOSED",
         TradeLedger.closed_at_utc >= today_start,
@@ -340,8 +352,8 @@ def test_daily_drawdown_circuit_breaker(db_session):
         gross_pnl=Decimal("-350.00"),
         net_pnl=Decimal("-350.00"),
         exit_reason="SL_HIT",
-        opened_at_utc=today_start + timedelta(hours=1),
-        closed_at_utc=today_start + timedelta(hours=2),
+        opened_at_utc=now - timedelta(minutes=20),
+        closed_at_utc=now - timedelta(minutes=5),
     )
     db_session.add(loss_trade)
     db_session.commit()
@@ -382,8 +394,8 @@ def test_daily_drawdown_circuit_breaker(db_session):
             gross_pnl=Decimal("-5.00"),
             net_pnl=Decimal("-5.00"),
             exit_reason="SL_HIT",
-            opened_at_utc=today_start + timedelta(hours=i + 1),
-            closed_at_utc=today_start + timedelta(hours=i + 1, minutes=10),
+            opened_at_utc=now - timedelta(seconds=240 - (i * 50)),
+            closed_at_utc=now - timedelta(seconds=210 - (i * 50)),
         )
         db_session.add(sl_t)
     db_session.commit()
@@ -480,7 +492,7 @@ def test_trade_geometry_and_net_rr():
     )
     assert ok_inv is False
     assert "Net R:R ratio" in msg_inv
-    assert "1.8" in msg_inv
+    assert "1.15" in msg_inv
 
     # 3. Minimum Structural SL distance: SL tighter than 1.2 * ATR(14) placed in noise
     ok_noise, msg_noise = risk_engine.validate_trade_geometry_and_rr(
@@ -670,7 +682,7 @@ def test_forensic_learner_sl_guard_and_clean_poisoned_rules(db_session):
 def test_rest_endpoints_guardrails_and_assign():
     """Test 10: Verify REST routes respond cleanly."""
     app = create_app(enable_lifespan_tasks=False)
-    client = TestClient(app)
+    client = TestClient(app, headers={"Authorization": f"Bearer {ensure_api_auth_token()}"})
 
     # 1. /api/ai-brain/risk-guardrails
     resp_gr = client.get("/api/ai-brain/risk-guardrails")
@@ -713,7 +725,7 @@ def test_saved_strategies_and_tested_pnl_vault(db_session):
 
     app = create_app(enable_lifespan_tasks=False)
     app.dependency_overrides[get_db] = lambda: db_session
-    client = TestClient(app)
+    client = TestClient(app, headers={"Authorization": f"Bearer {ensure_api_auth_token()}"})
 
     # 1. GET /api/ai-brain/saved-strategies
     resp_list = client.get("/api/ai-brain/saved-strategies")

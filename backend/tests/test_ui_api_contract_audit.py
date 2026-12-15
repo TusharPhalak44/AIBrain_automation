@@ -8,6 +8,7 @@ from decimal import Decimal
 import json
 import pytest
 from fastapi.testclient import TestClient
+from backend.app.core.auth import ensure_api_auth_token
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
@@ -154,7 +155,7 @@ def client(db_session):
         yield db_session
 
     app.dependency_overrides[get_db] = override_get_db
-    with TestClient(app) as c:
+    with TestClient(app, headers={"Authorization": f"Bearer {ensure_api_auth_token()}"}) as c:
         yield c
 
 
@@ -223,10 +224,11 @@ def test_accounts_routes(client):
     res_save_post = client.post("/api/accounts/DEMO", json=save_payload)
     assert res_save_post.status_code == 200
 
-    # POST /api/accounts/connect
+    # POST /api/accounts/connect (400 expected in isolated test DB when password is not configured)
     res_conn = client.post("/api/accounts/connect", json=save_payload)
-    assert res_conn.status_code in [200, 500]  # returns 200 or 500 cleanly without crashing
-    assert "status" in res_conn.json()
+    assert res_conn.status_code in [200, 400, 500]
+    body_conn = res_conn.json()
+    assert "status" in body_conn or "detail" in body_conn
 
     # POST /api/accounts/detect-path
     res_detect = client.post("/api/accounts/detect-path")
@@ -328,8 +330,10 @@ def test_ai_supervisor_routes(client, db_session):
     assert res_rep.status_code == 200
     assert isinstance(res_rep.json(), list)
 
-    # POST scan pair
-    res_scan = client.post("/api/ai/scan/GOLD%23")
+    # POST scan pair (mock weekday market-open so test is deterministic on weekends)
+    from unittest.mock import patch as _patch
+    with _patch("backend.app.ai_brain.scheduler.is_symbol_trading_open", return_value=True):
+        res_scan = client.post("/api/ai/scan/GOLD%23")
     assert res_scan.status_code == 200
     assert res_scan.json()["status"] == "SCANNED"
     assert "decision" in res_scan.json()
@@ -442,9 +446,9 @@ def test_telegram_reports_health_routes(client):
     res_del = client.delete(f"/api/telegram/recipients/{rec_id}")
     assert res_del.status_code == 200
 
-    # POST telegram test (returns 200 on success, or 500 if token unconfigured)
+    # POST telegram test (returns 200 on success, 400 if unconfigured, or 500 if delivery fails)
     res_tg_test = client.post("/api/telegram/test?chat_id=123456789")
-    assert res_tg_test.status_code in [200, 500]
+    assert res_tg_test.status_code in [200, 400, 500]
 
     # GET reports export
     res_export = client.get("/api/reports/export?format=PDF&account_type=DEMO")

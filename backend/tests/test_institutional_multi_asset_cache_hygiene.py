@@ -41,6 +41,7 @@ from backend.app.ai_brain.gemini_supervisor import (
 )
 from backend.app.ai_brain.market_packet import MarketPacket
 from fastapi.testclient import TestClient
+from backend.app.core.auth import ensure_api_auth_token
 from backend.app.api.server import app
 
 
@@ -81,7 +82,7 @@ def test_db_session():
 
 @pytest.fixture(scope="module")
 def client():
-    return TestClient(app)
+    return TestClient(app, headers={"Authorization": f"Bearer {ensure_api_auth_token()}"})
 
 
 # =============================================================================

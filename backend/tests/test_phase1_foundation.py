@@ -162,12 +162,12 @@ async def test_safe_demo_live_switch_guard():
     # 1. Switching to LIVE without confirm_token must fail
     ok, res = await connector.switch_account_profile("LIVE", confirm_token=None)
     assert ok is False
-    assert res["error"] == "CONFIRM_TOKEN_REQUIRED"
+    assert res["error"] == "LIVE_CHALLENGE_REQUIRED"
 
     # 2. Switching to LIVE with invalid token must fail
     ok, res = await connector.switch_account_profile("LIVE", confirm_token="WRONG_TOKEN")
     assert ok is False
-    assert res["error"] == "CONFIRM_TOKEN_REQUIRED"
+    assert res["error"] == "LIVE_CHALLENGE_REQUIRED"
 
     # 3. Switching with invalid account type must fail
     ok, res = await connector.switch_account_profile("INVALID_TYPE")

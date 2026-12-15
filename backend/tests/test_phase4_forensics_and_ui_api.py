@@ -5,6 +5,7 @@ from decimal import Decimal
 import json
 import pytest
 from fastapi.testclient import TestClient
+from backend.app.core.auth import ensure_api_auth_token
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
@@ -81,7 +82,7 @@ def client(db_session):
         yield db_session
 
     app.dependency_overrides[get_db] = override_get_db
-    with TestClient(app) as c:
+    with TestClient(app, headers={"Authorization": f"Bearer {ensure_api_auth_token()}"}) as c:
         yield c
 
 
@@ -231,14 +232,31 @@ def test_shadow_validation_replay_and_gate(db_session):
     rule.status = "LIVE"
     db_session.commit()
 
+    # A counter-trend rule must only fire when the setup REALLY conflicts with the HTF bias
     is_blocked, block_reason = forensic_learner.check_live_rules_filter(
         symbol="BTCUSD#",
         mode="SWING",
         direction="SELL",
         db=db_session,
+        context={"htf_bias_conflict": True},
     )
     assert is_blocked is True
     assert code in block_reason
+
+    not_blocked, _ = forensic_learner.check_live_rules_filter(
+        symbol="BTCUSD#",
+        mode="SWING",
+        direction="SELL",
+        db=db_session,
+        context={"htf_bias_conflict": False},
+    )
+    assert not_blocked is False, "Legacy ema_trend rule must not blanket-block aligned trades"
+
+    # Without any context the rule cannot be evaluated: it must not block (fail-safe, not fail-closed forever)
+    no_ctx_blocked, _ = forensic_learner.check_live_rules_filter(
+        symbol="BTCUSD#", mode="SWING", direction="SELL", db=db_session,
+    )
+    assert no_ctx_blocked is False
 
 
 def test_learned_rules_and_forensics_rest_api(client, db_session):
@@ -267,3 +285,46 @@ def test_learned_rules_and_forensics_rest_api(client, db_session):
         data = f_resp.json()
         assert data["status"] == "COMPLETED"
         assert "loss_postmortem_text" in data
+
+
+def test_postmortem_never_creates_unvalidated_live_rule(db_session):
+    """One stop-out must create a CANDIDATE rule, never an instantly-LIVE blocking rule."""
+    from backend.app.db.models import LearnedPairRule
+    now = datetime.now(timezone.utc)
+    db_session.query(LearnedPairRule).filter(LearnedPairRule.symbol == "EURUSD#").delete(synchronize_session=False)
+    db_session.commit()
+    trade = TradeLedger(
+        account_type="DEMO", position_id=880001, order_ticket=880001, symbol="EURUSD#",
+        magic_number=1001, mode="SCALP", direction="BUY", status="CLOSED",
+        lots=Decimal("0.05"), initial_lots=Decimal("0.05"),
+        entry_price=Decimal("1.1000"), sl=Decimal("1.0980"), initial_sl=Decimal("1.0980"),
+        tp1=Decimal("1.1030"), tp2=Decimal("1.1050"),
+        exit_price=Decimal("1.0970"),  # overshoot > 15% so it is not classed as a wick/liquidity run
+        net_pnl=Decimal("-30.00"), exit_reason="SL_HIT",
+        opened_at_utc=now - timedelta(minutes=40), closed_at_utc=now,
+    )
+    db_session.add(trade)
+    db_session.commit()
+    rule = forensic_learner.run_sl_hit_postmortem(trade.id, db_session)
+    assert rule is not None
+    assert rule.status == "CANDIDATE", "A single loss must never create an instantly LIVE rule"
+    # And a CANDIDATE rule never affects live execution
+    blocked, _ = forensic_learner.check_live_rules_filter(
+        "EURUSD#", "SCALP", "BUY", db_session, context={"htf_bias_conflict": True}
+    )
+    assert blocked is False
+
+
+def test_legacy_inert_indicators_never_blanket_block(db_session):
+    """market_regime / liquidity_sweep legacy rules are not evaluable live and must not block everything."""
+    from backend.app.db.models import LearnedPairRule
+    db_session.query(LearnedPairRule).filter(LearnedPairRule.symbol == "AUDUSD#").delete(synchronize_session=False)
+    db_session.commit()
+    db_session.add(LearnedPairRule(
+        rule_code="LEGACY_INERT_REGIME_TEST", symbol="AUDUSD#", mode="SCALP", status="LIVE",
+        condition_json=json.dumps({"indicator": "market_regime", "op": "==", "val": "CHOP", "filter_action": "BLOCK_BUY"}),
+        action_json=json.dumps({"action": "BLOCK"}),
+    ))
+    db_session.commit()
+    blocked, _ = forensic_learner.check_live_rules_filter("AUDUSD#", "SCALP", "BUY", db_session, context={})
+    assert blocked is False

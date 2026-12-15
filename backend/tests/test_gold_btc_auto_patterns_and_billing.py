@@ -13,6 +13,7 @@ import pytest
 import numpy as np
 import pandas as pd
 from fastapi.testclient import TestClient
+from backend.app.core.auth import ensure_api_auth_token
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
@@ -49,36 +50,11 @@ from backend.app.ai_brain.gemini_supervisor import gemini_supervisor
 from backend.app.ai_brain.scheduler import LiveIntervalScheduler
 from backend.app.api.server import create_app
 
-# Isolated Test Database
-TEST_DB_NAME = "xm_trading_v2_test"
-TEST_DB_URI = f"mysql+pymysql://root:@127.0.0.1:3306/{TEST_DB_NAME}?charset=utf8mb4"
-
-test_engine = create_engine(TEST_DB_URI, pool_pre_ping=True)
-TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=test_engine)
-
-
 @pytest.fixture(scope="module", autouse=True)
-def setup_test_db():
-    """Ensure test database exists and is populated."""
-    root_engine = create_engine(settings.mysql_base_uri, isolation_level="AUTOCOMMIT")
-    with root_engine.connect() as conn:
-        conn.execute(text(f"CREATE DATABASE IF NOT EXISTS `{TEST_DB_NAME}`;"))
-    root_engine.dispose()
-
-    Base.metadata.drop_all(bind=test_engine)
+def setup_test_db(test_engine):
+    """Ensure isolated test database schema & seed rows exist using shared conftest test_engine."""
     init_db(bind_engine=test_engine)
     yield
-    Base.metadata.drop_all(bind=test_engine)
-
-
-@pytest.fixture
-def db_session():
-    """Provide transactional session for test case."""
-    session = TestingSessionLocal()
-    try:
-        yield session
-    finally:
-        session.close()
 
 
 @pytest.fixture
@@ -93,7 +69,7 @@ def client(db_session):
             pass
 
     app.dependency_overrides[get_db] = override_get_db
-    with TestClient(app) as c:
+    with TestClient(app, headers={"Authorization": f"Bearer {ensure_api_auth_token()}"}) as c:
         yield c
 
 
@@ -192,6 +168,10 @@ async def test_auto_execution_and_anti_chase_drift_guard(db_session):
     - If price is within drift tolerance, executes direct MARKET order.
     """
     sched = LiveIntervalScheduler(session_factory=lambda: db_session)
+    st = db_session.query(AppSettings).filter_by(id=1).first()
+    if st:
+        st.paper_trading_enabled = True
+        db_session.commit()
 
     # Mock report
     rep = GeminiAnalysisReport(
@@ -233,6 +213,9 @@ async def test_auto_execution_and_anti_chase_drift_guard(db_session):
     assert trade.direction == "BUY"
     assert float(trade.sl) == 2640.00
     assert float(trade.tp2) == 2680.00
+    if st:
+        st.paper_trading_enabled = False
+        db_session.commit()
 
 
 # ---------------------------------------------------------------------------

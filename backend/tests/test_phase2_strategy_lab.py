@@ -15,6 +15,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
+from backend.app.core.auth import ensure_api_auth_token
 from sqlalchemy.orm import sessionmaker
 
 from backend.app.api.server import create_app
@@ -402,7 +403,7 @@ def strategy_client(test_engine):
             db.close()
 
     test_app.dependency_overrides[get_db] = _override_get_db
-    with TestClient(test_app) as client:
+    with TestClient(test_app, headers={"Authorization": f"Bearer {ensure_api_auth_token()}"}) as client:
         yield client
     test_app.dependency_overrides.clear()
 

@@ -5,6 +5,7 @@ from decimal import Decimal
 import pytest
 from unittest.mock import MagicMock, patch
 from fastapi.testclient import TestClient
+from backend.app.core.auth import ensure_api_auth_token
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
@@ -51,7 +52,7 @@ def client(db_session):
         yield db_session
 
     app.dependency_overrides[get_db] = override_get_db
-    with TestClient(app) as c:
+    with TestClient(app, headers={"Authorization": f"Bearer {ensure_api_auth_token()}"}) as c:
         yield c
 
 
