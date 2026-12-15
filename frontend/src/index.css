@@ -2,6 +2,33 @@
 @tailwind components;
 @tailwind utilities;
 
+html,
+body,
+#root {
+  max-width: 100vw;
+  overflow-x: hidden;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* Mobile safe-area inset utilities (iOS notch / gesture bar) */
+.safe-top {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+.safe-bottom {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.pb-mobile-nav {
+  padding-bottom: calc(4.75rem + env(safe-area-inset-bottom, 0px));
+}
+
+@media (min-width: 768px) {
+  .pb-mobile-nav {
+    padding-bottom: 0.875rem;
+  }
+}
+
 /* Scrollbar customization */
 ::-webkit-scrollbar {
   width: 6px;
@@ -33,4 +60,3 @@
 .animate-spin-slow {
   animation: spin-slow 12s linear infinite;
 }
-

@@ -16,11 +16,14 @@ import {
   RotateCcw,
   SlidersHorizontal,
   ExternalLink,
+  Database,
+  Trash2,
 } from "lucide-react";
 import { INSTRUMENTS, InstrumentInfo, isMarketOpen, getAssetClassColor } from "../../constants/instruments";
 import { api } from "../../services/api";
 import { useToast } from "../Toast";
 import { fmtUsd, fmtPct } from "../../utils/format";
+import { HardeningMetricsPanel } from "./HardeningMetricsPanel";
 
 interface RiskPairSettingsTabProps {
   onOpenAdvancedSettings?: () => void;
@@ -41,8 +44,11 @@ export const RiskPairSettingsTab: React.FC<RiskPairSettingsTabProps> = ({
   const toast = useToast();
   const [loading, setLoading] = useState(false);
   const [guardrails, setGuardrails] = useState<any>(null);
+  const [appSettings, setAppSettings] = useState<any>(null);
   const [isResettingCb, setIsResettingCb] = useState(false);
   const [isSavingPairs, setIsSavingPairs] = useState(false);
+  const [cacheStatus, setCacheStatus] = useState<any>(null);
+  const [cacheClearing, setCacheClearing] = useState(false);
 
   // Per-pair configuration state
   const [pairConfigs, setPairConfigs] = useState<Record<string, PairConfigState>>(() => {
@@ -56,15 +62,33 @@ export const RiskPairSettingsTab: React.FC<RiskPairSettingsTabProps> = ({
     return initial;
   });
 
-  // Fetch live guardrails & scheduler status
+  // Fetch live guardrails, settings & scheduler status
   const fetchTelemetry = useCallback(async () => {
     try {
-      const [grRes, schedRes] = await Promise.all([
+      const [grRes, schedRes, stRes, cacheRes] = await Promise.all([
         api.ai.getRiskGuardrails(),
         api.ai.getScannerConfig().catch(() => null),
+        api.settings.get().catch(() => null),
+        api.ai.getCacheStatus().catch(() => null),
       ]);
       if (grRes) setGuardrails(grRes);
-      if (schedRes && schedRes.pair_configs) {
+      if (stRes) setAppSettings(stRes);
+      if (cacheRes) setCacheStatus(cacheRes);
+      if (schedRes && Array.isArray(schedRes.pairs)) {
+        setPairConfigs((prev) => {
+          const updated = { ...prev };
+          schedRes.pairs.forEach((p: any) => {
+            if (p?.symbol && updated[p.symbol]) {
+              updated[p.symbol] = {
+                ...updated[p.symbol],
+                enabled: p.enabled ?? updated[p.symbol].enabled,
+                max_spread_points: p.max_spread_points ?? updated[p.symbol].max_spread_points,
+              };
+            }
+          });
+          return updated;
+        });
+      } else if (schedRes && schedRes.pair_configs) {
         setPairConfigs((prev) => {
           const updated = { ...prev };
           Object.keys(schedRes.pair_configs).forEach((sym) => {
@@ -88,6 +112,30 @@ export const RiskPairSettingsTab: React.FC<RiskPairSettingsTabProps> = ({
     const timer = setInterval(fetchTelemetry, 8000);
     return () => clearInterval(timer);
   }, [fetchTelemetry]);
+
+  const handleClearCacheNow = async () => {
+    setCacheClearing(true);
+    try {
+      const res = await api.ai.clearCache(true);
+      toast.success("Cache Purged", res?.message || "Cleared stale tick buffers and market packet caches.");
+      await fetchTelemetry();
+    } catch (e: any) {
+      toast.error("Cache Clear Failed", e?.message || String(e));
+    } finally {
+      setCacheClearing(false);
+    }
+  };
+
+  const handleToggleAutoDailyCache = async () => {
+    try {
+      const next = !cacheStatus?.auto_daily_enabled;
+      const res = await api.ai.updateCacheConfig({ auto_daily_enabled: next });
+      if (res) setCacheStatus(res);
+      toast.info("Cache Policy Updated", next ? "Automated daily purge enabled (00:05 UTC)." : "Automated daily purge disabled.");
+    } catch (e: any) {
+      toast.error("Cache Policy Failed", e?.message || String(e));
+    }
+  };
 
   // Reset Circuit Breaker
   const handleResetCircuitBreaker = async () => {
@@ -223,16 +271,20 @@ export const RiskPairSettingsTab: React.FC<RiskPairSettingsTabProps> = ({
             <div className="flex justify-between items-center py-1 border-b border-slate-900">
               <span className="text-slate-400">Total Portfolio Risk:</span>
               <span className="font-bold text-cyan-400">
-                {guardrails?.open_risk_pct?.toFixed(2) ?? "0.00"}% / 2.50%
+                {guardrails?.open_risk_pct?.toFixed(2) ?? "0.00"}% / {(guardrails?.max_risk_pct ?? 2.0).toFixed(2)}%
               </span>
             </div>
             <div className="flex justify-between items-center py-1 border-b border-slate-900">
-              <span className="text-slate-400">Risk Per Trade:</span>
-              <span className="font-bold text-emerald-400">0.50% ($50.00 Cap)</span>
+              <span className="text-slate-400">Risk Per Trade (Scalp / Swing):</span>
+              <span className="font-bold text-emerald-400">
+                {fmtPct(appSettings?.scalp_risk_pct ?? 0.5)} / {fmtPct(appSettings?.swing_risk_pct ?? 1.0)} ({fmtUsd(appSettings?.max_dollar_risk_per_trade ?? 50)} Cap)
+              </span>
             </div>
             <div className="flex justify-between items-center py-1">
               <span className="text-slate-400">Margin Cap:</span>
-              <span className="font-bold text-slate-200">18.00% Max Leverage</span>
+              <span className="font-bold text-slate-200">
+                {fmtPct(appSettings?.max_margin_usage_pct ?? 18.0)} Max Margin
+              </span>
             </div>
           </div>
         </div>
@@ -296,11 +348,15 @@ export const RiskPairSettingsTab: React.FC<RiskPairSettingsTabProps> = ({
           <div className="space-y-2 text-xs font-mono">
             <div className="flex justify-between items-center py-1 border-b border-slate-900">
               <span className="text-slate-400">Daily Drawdown Limit:</span>
-              <span className="font-bold text-rose-400">-3.00% Daily Soft-Stop</span>
+              <span className="font-bold text-rose-400">
+                -{fmtPct(appSettings?.daily_dd_limit_pct ?? 2.5)} Daily Soft-Stop
+              </span>
             </div>
             <div className="flex justify-between items-center py-1 border-b border-slate-900">
               <span className="text-slate-400">Consecutive Loss Lock:</span>
-              <span className="font-bold text-amber-400">4 Consecutive SL Hits</span>
+              <span className="font-bold text-amber-400">
+                {appSettings?.kill_switch_max_consecutive_losses ?? 4} Consecutive SL Hits
+              </span>
             </div>
             <div className="flex justify-between items-center py-1">
               <span className="text-slate-400">Post-Exit Cooldown:</span>
@@ -428,7 +484,7 @@ export const RiskPairSettingsTab: React.FC<RiskPairSettingsTabProps> = ({
                         <input
                           type="number"
                           min={1}
-                          max={500}
+                          max={10000}
                           value={conf.max_spread_points}
                           onChange={(e) =>
                             handleSpreadChange(inst.symbol, parseInt(e.target.value) || 1)
@@ -457,6 +513,73 @@ export const RiskPairSettingsTab: React.FC<RiskPairSettingsTabProps> = ({
           </table>
         </div>
       </div>
+
+      {/* Daily Cache Hygiene & Memory Control (Single home, moved from Live Radar) */}
+      <div className="bg-[#0f1623] border border-slate-800/80 rounded-2xl p-4 shadow-xl space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 pb-3">
+          <div className="flex items-center gap-2.5">
+            <Database className="w-5 h-5 text-cyan-400" />
+            <div>
+              <h4 className="font-bold text-white text-xs font-mono uppercase">
+                Daily Cache Hygiene &amp; Memory Control
+              </h4>
+              <div className="text-[10px] text-slate-400">
+                Purges stale tick buffers, radar hashes and market packet caches.
+              </div>
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={handleToggleAutoDailyCache}
+              className={`px-3 py-1.5 rounded-xl text-xs font-mono font-bold transition border ${
+                cacheStatus?.auto_daily_enabled
+                  ? "bg-slate-900 text-slate-300 border-slate-700 hover:bg-slate-800"
+                  : "bg-emerald-600 hover:bg-emerald-500 text-white border-transparent"
+              }`}
+            >
+              {cacheStatus?.auto_daily_enabled ? "Disable Auto Daily Purge" : "Enable Auto Purge (00:05 UTC)"}
+            </button>
+            <button
+              onClick={handleClearCacheNow}
+              disabled={cacheClearing}
+              className="px-3 py-1.5 bg-rose-600/20 hover:bg-rose-600/30 text-rose-300 border border-rose-500/40 rounded-xl text-xs font-mono font-bold transition flex items-center gap-1.5 disabled:opacity-50"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>{cacheClearing ? "Clearing..." : "Clear Cache Now"}</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs font-mono">
+          <div className="p-3 bg-slate-900/80 rounded-xl border border-slate-800/80">
+            <span className="text-slate-500 text-[10px] uppercase">Cached Entries</span>
+            <div className="text-base font-bold text-white mt-0.5">
+              {cacheStatus?.cached_entries_count ?? 0}
+            </div>
+          </div>
+          <div className="p-3 bg-slate-900/80 rounded-xl border border-slate-800/80">
+            <span className="text-slate-500 text-[10px] uppercase">Buffer Footprint</span>
+            <div className="text-base font-bold text-cyan-400 mt-0.5">
+              {cacheStatus?.estimated_size_kb ?? 0} KB
+            </div>
+          </div>
+          <div className="p-3 bg-slate-900/80 rounded-xl border border-slate-800/80">
+            <span className="text-slate-500 text-[10px] uppercase">Auto Daily Purge</span>
+            <div className="text-xs font-bold text-white mt-1">
+              {cacheStatus?.auto_daily_enabled ? "ENABLED (00:05 UTC)" : "DISABLED"}
+            </div>
+          </div>
+          <div className="p-3 bg-slate-900/80 rounded-xl border border-slate-800/80">
+            <span className="text-slate-500 text-[10px] uppercase">Health Status</span>
+            <div className="text-xs font-bold text-emerald-400 mt-1">
+              {cacheStatus?.health_badge || "OPTIMAL"}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Phase 7 Operational Hardening Metrics, Divergence Monitor & Verified Backups */}
+      <HardeningMetricsPanel accountType={appSettings?.active_account_type} />
     </div>
   );
 };

@@ -68,12 +68,27 @@ export function fmtConfidence(val: unknown): string {
 }
 
 /**
- * Format lot sizing (e.g. 0.01 or 0.10).
+ * Format lot sizing (e.g. 0.01, 0.10, or 0.018 without hiding micro partial decimals).
  */
 export function fmtLots(val: unknown): string {
   if (val === null || val === undefined || val === "") return "0.01";
   const num = typeof val === "number" ? val : parseFloat(String(val));
   if (!Number.isFinite(num)) return "0.01";
+  const fixed3 = num.toFixed(3);
+  return fixed3.endsWith("0") ? num.toFixed(2) : fixed3;
+}
+
+/**
+ * Format Profit Factor strictly capped at 10.00 (never displays misleading 99 / 99.99).
+ */
+export function fmtPf(val: unknown, trades?: number): string {
+  if (typeof trades === "number" && trades < 100) {
+    return "N/A (<100t)";
+  }
+  if (val === null || val === undefined || val === "") return "0.00";
+  const num = typeof val === "number" ? val : parseFloat(String(val));
+  if (!Number.isFinite(num) || num < 0) return "0.00";
+  if (num >= 10.0) return "10.00+";
   return num.toFixed(2);
 }
 

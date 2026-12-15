@@ -18,9 +18,12 @@ import {
   Check,
   Zap,
 } from "lucide-react";
-import { fmtUsd, fmtPct, safeArr } from "../../utils/format";
+import { fmtUsd, fmtPct, fmtPf, safeArr } from "../../utils/format";
+import { INSTRUMENTS } from "../../constants/instruments";
 import { api } from "../../services/api";
 import { useToast } from "../Toast";
+import { StrategyLeaderboardPanel } from "./StrategyLeaderboardPanel";
+import { AIResearchPanel } from "./AIResearchPanel";
 
 interface StrategyLabTabProps {
   selectedSymbol: string;
@@ -43,14 +46,27 @@ export const StrategyLabTab: React.FC<StrategyLabTabProps> = ({
     message?: string;
   } | null>(null);
 
-  // Backtest State
+  // Backtest State (Phase 3 Unified Backtester)
   const [backtestSymbol, setBacktestSymbol] = useState(selectedSymbol);
-  const [backtestTf, setBacktestTf] = useState("H1");
-  const [testMode, setTestMode] = useState("ACCOUNT_100");
+  const [backtestTf, setBacktestTf] = useState("M15");
+  const [testMode, setTestMode] = useState("PIPELINE_REPLAY");
+  const [combineMode, setCombineMode] = useState("STRATEGY_AS_TRIGGER");
+  const [walkForward, setWalkForward] = useState(false);
+  const [dateFrom, setDateFrom] = useState("");
+  const [dateTo, setDateTo] = useState("");
   const [barsCount, setBarsCount] = useState(500);
   const [riskPct, setRiskPct] = useState(1.0);
   const [isRunningBacktest, setIsRunningBacktest] = useState(false);
+  const [isComparing, setIsComparing] = useState(false);
   const [backtestResult, setBacktestResult] = useState<any | null>(null);
+  const [compareResult, setCompareResult] = useState<any | null>(null);
+  const [showApplyConfirm, setShowApplyConfirm] = useState(false);
+  const [applySlot, setApplySlot] = useState<"SCALP" | "SWING">("SCALP");
+  const [isApplyingLive, setIsApplyingLive] = useState(false);
+  const [isSendingForensics, setIsSendingForensics] = useState(false);
+
+  // Strategy Lab sub-tab state (2 focused views: Auto-Research & Sandbox | Leaderboard & Promotion)
+  const [labSubTab, setLabSubTab] = useState<"BACKTESTER" | "LEADERBOARD">("BACKTESTER");
 
   // Saved Vault Leaderboard State
   const [savedVault, setSavedVault] = useState<any[]>([]);
@@ -67,6 +83,10 @@ export const StrategyLabTab: React.FC<StrategyLabTabProps> = ({
     fetchStrategies();
     fetchSavedVault();
   }, []);
+
+  useEffect(() => {
+    setBacktestSymbol(selectedSymbol);
+  }, [selectedSymbol]);
 
   const fetchStrategies = async () => {
     try {
@@ -133,12 +153,23 @@ export const StrategyLabTab: React.FC<StrategyLabTabProps> = ({
 
   const handleSaveStrategy = async () => {
     try {
-      const res = await api.strategies.create({
-        name: strategyName,
-        target_mode: targetMode,
-        python_code: strategyCode,
-      });
-      toast.success("Strategy Saved", `Strategy "${strategyName}" persisted to MySQL.`);
+      const currentStrat = strategies.find((s) => s.id === selectedStrategyId);
+      if (selectedStrategyId && currentStrat && !currentStrat.is_builtin) {
+        await api.strategies.update(selectedStrategyId, {
+          name: strategyName,
+          target_mode: targetMode,
+          python_code: strategyCode,
+        });
+        toast.success("Strategy Updated", `Updated custom strategy "${strategyName}" in MySQL.`);
+      } else {
+        const res = await api.strategies.create({
+          name: strategyName,
+          target_mode: targetMode,
+          python_code: strategyCode,
+        });
+        if (res?.id) setSelectedStrategyId(res.id);
+        toast.success("Strategy Saved", `Strategy "${strategyName}" persisted to MySQL.`);
+      }
       fetchStrategies();
     } catch (e: any) {
       toast.error("Save Failed", e.message || String(e));
@@ -179,25 +210,110 @@ export const StrategyLabTab: React.FC<StrategyLabTabProps> = ({
     setBacktestResult(null);
     try {
       const payload: any = {
-        strategy_code: strategyCode,
         symbol: backtestSymbol,
         timeframe: backtestTf,
         test_mode: testMode,
+        combine_mode: combineMode,
+        walk_forward: walkForward,
         bars_count: barsCount,
         risk_pct: riskPct,
       };
-      if (selectedStrategyId) {
-        payload.strategy_id = selectedStrategyId;
+      if (combineMode !== "AI_RULES_ONLY") {
+        payload.strategy_code = strategyCode;
+        if (selectedStrategyId) {
+          payload.strategy_id = selectedStrategyId;
+        }
       }
+      if (dateFrom) payload.date_from = dateFrom;
+      if (dateTo) payload.date_to = dateTo;
 
       const data = await api.strategies.backtest(payload);
       setBacktestResult(data);
-      setSnapshotLabel(`${strategyName} - ${backtestSymbol} (${fmtPct(data.net_roi_pct, true)})`);
-      toast.success("Backtest Completed", `${testMode} test on ${backtestSymbol} (${backtestTf}) finished.`);
+      setSnapshotLabel(`${strategyName} [${combineMode}] - ${backtestSymbol} (${fmtPct(data.net_roi_pct, true)})`);
+      toast.success("Backtest Completed", `${combineMode} (${data.replay_mode_label || "deterministic"}) on ${backtestSymbol} (${backtestTf}) finished.`);
     } catch (e: any) {
       toast.error("Backtest Failed", e.message || String(e));
     } finally {
       setIsRunningBacktest(false);
+    }
+  };
+
+  const handleCompareModes = async () => {
+    setIsComparing(true);
+    setCompareResult(null);
+    try {
+      const payload: any = {
+        symbol: backtestSymbol,
+        timeframe: backtestTf,
+        test_mode: testMode,
+        bars_count: barsCount,
+      };
+      if (strategyCode) payload.strategy_code = strategyCode;
+      if (selectedStrategyId) payload.strategy_id = selectedStrategyId;
+      if (dateFrom) payload.date_from = dateFrom;
+      if (dateTo) payload.date_to = dateTo;
+      const data = await api.strategies.compare(payload);
+      setCompareResult(data);
+      toast.success("Mode Comparison Complete", `Compared all 4 combine modes on ${backtestSymbol}.`);
+    } catch (e: any) {
+      toast.error("Comparison Failed", e.message || String(e));
+    } finally {
+      setIsComparing(false);
+    }
+  };
+
+  const handleCsvUpload = async (evt: React.ChangeEvent<HTMLInputElement>) => {
+    const file = evt.target.files?.[0];
+    if (!file) return;
+    try {
+      const csvText = await file.text();
+      const res = await api.strategies.uploadOhlcv({
+        symbol: backtestSymbol,
+        timeframe: backtestTf,
+        csv_text: csvText,
+      });
+      toast.success("OHLCV Cached", `Validated & cached ${res.bars_cached} real bars for ${res.symbol} (${res.timeframe}).`);
+    } catch (e: any) {
+      toast.error("CSV Upload Rejected", e.message || String(e));
+    } finally {
+      evt.target.value = "";
+    }
+  };
+
+  const handleConfirmApplyToLive = async () => {
+    if (!selectedStrategyId) {
+      toast.warning("Save Strategy First", "Save the strategy script to MySQL before assigning it to live bots.");
+      return;
+    }
+    setIsApplyingLive(true);
+    try {
+      const payload = applySlot === "SCALP" ? { scalp_strategy_id: selectedStrategyId } : { swing_strategy_id: selectedStrategyId };
+      await api.pairs.assignStrategy(backtestSymbol, payload);
+      toast.success("Applied to Live Bot", `Assigned "${strategyName}" to ${backtestSymbol} (${applySlot}).`);
+      setShowApplyConfirm(false);
+    } catch (e: any) {
+      toast.error("Apply Failed", e.message || String(e));
+    } finally {
+      setIsApplyingLive(false);
+    }
+  };
+
+  const handleSendLosingTradesToForensics = async () => {
+    if (!backtestResult?.backtest_run_id) {
+      toast.warning("No Backtest Run", "Run a backtest first before sending losing trades to AI Forensics.");
+      return;
+    }
+    setIsSendingForensics(true);
+    try {
+      const res = await api.ai.analyzeBacktestLosses(backtestResult.backtest_run_id);
+      toast.success(
+        "AI Forensics Complete",
+        `Analyzed ${res.autopsies_created ?? 0} losing/low-R trade(s) from run #${backtestResult.backtest_run_id}. View them in Trade Book → Trade Autopsies.`
+      );
+    } catch (e: any) {
+      toast.error("Forensics Failed", e.message || String(e));
+    } finally {
+      setIsSendingForensics(false);
     }
   };
 
@@ -253,17 +369,21 @@ export const StrategyLabTab: React.FC<StrategyLabTabProps> = ({
     }
   };
 
-  const handleDeployToLive = async (item: any) => {
+  const handleSendToShadow = async (item: any) => {
     setDeployingId(item.id);
     try {
-      const res = await api.aiBrain.applySavedStrategy(item.id);
+      const res = await api.aiBrain.sendSavedStrategyToShadow(item.id, {
+        combination_id: item.combination_id || undefined,
+        approved_by: "operator",
+        reason: `Sent vault card "${item.name}" to SHADOW`,
+      });
       toast.success(
-        "Deployed to Live Scanner",
-        `Strategy "${item.name}" deployed to live scanner across ${res.applied_pairs?.length || 0} symbols.`
+        "Sent to SHADOW (Signal-Only)",
+        res?.message || `Strategy "${item.name}" entered SHADOW via PromotionManager (LIVE requires manual approval gate).`
       );
       await fetchSavedVault();
     } catch (e: any) {
-      toast.error("Deploy Failed", e.message || String(e));
+      toast.error("Send to SHADOW Blocked", e.message || String(e));
     } finally {
       setDeployingId(null);
     }
@@ -375,10 +495,43 @@ export const StrategyLabTab: React.FC<StrategyLabTabProps> = ({
 
   return (
     <div className="space-y-4">
-      {/* Top Grid: Editor (7 cols) + Strategy Tester (5 cols) */}
+      {/* Strategy Lab Workspace Sub-Tab Bar (2 focused views) */}
+      <div className="flex flex-wrap items-center justify-between gap-2 bg-[#121824] border border-slate-800 rounded-xl px-3 py-2">
+        <div className="flex items-center gap-1.5">
+          <button
+            onClick={() => setLabSubTab("BACKTESTER")}
+            className={`px-3 py-1.5 rounded-lg text-xs font-bold transition ${
+              labSubTab === "BACKTESTER"
+                ? "bg-blue-600 text-white shadow"
+                : "bg-slate-900 text-slate-400 hover:text-white"
+            }`}
+          >
+            Sandbox &amp; AI Auto-Research
+          </button>
+          <button
+            onClick={() => setLabSubTab("LEADERBOARD")}
+            className={`px-3 py-1.5 rounded-lg text-xs font-bold transition ${
+              labSubTab === "LEADERBOARD"
+                ? "bg-emerald-600 text-white shadow"
+                : "bg-slate-900 text-slate-400 hover:text-white"
+            }`}
+          >
+            Leaderboard &amp; Promotion
+          </button>
+        </div>
+        <span className="text-[11px] font-mono text-slate-400">
+          Python Sandbox · Phase 4 Factory · AI Auto-Research · SHADOW → DEMO → Manual LIVE Approval
+        </span>
+      </div>
+
+      {labSubTab === "LEADERBOARD" && <StrategyLeaderboardPanel />}
+
+      {/* Top Grid: Python Strategy Sandbox (5 cols) + Autonomous AI Strategy Lab (7 cols) */}
+      {labSubTab === "BACKTESTER" && (
+      <>
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-        {/* Left: Strategy Code Editor & Security Verification (7 cols) */}
-        <div className="lg:col-span-7 bg-[#121824] border border-slate-800 rounded-xl p-4 flex flex-col space-y-3">
+        {/* Left: Strategy Code Editor & Security Verification (5 cols) */}
+        <div className="lg:col-span-5 bg-[#121824] border border-slate-800 rounded-xl p-4 flex flex-col space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
             <div className="flex items-center gap-2">
               <Code className="w-5 h-5 text-blue-400" />
@@ -490,189 +643,255 @@ export const StrategyLabTab: React.FC<StrategyLabTabProps> = ({
               </div>
             )}
           </div>
-        </div>
 
-        {/* Right: $100 Strategy Tester & Fee Accounting (5 cols) */}
-        <div className="lg:col-span-5 bg-[#121824] border border-slate-800 rounded-xl p-4 flex flex-col space-y-3">
-          <div className="border-b border-slate-800 pb-2.5 flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <BarChart2 className="w-5 h-5 text-emerald-400" />
-              <span className="font-bold text-white text-sm">$100 STRATEGY TESTER</span>
-            </div>
-            <span className="text-[10px] text-slate-400 font-mono">XM Global Fee Model</span>
-          </div>
-
-          {/* Configuration Grid */}
-          <div className="grid grid-cols-2 gap-2 text-xs">
-            <div>
-              <label className="text-slate-400 block mb-0.5">Symbol</label>
+          {/* Sandbox Backtest Controls (Real MT5 / Cached History Only) */}
+          <div className="pt-2 border-t border-slate-800/80 space-y-2">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-xs font-mono">
               <select
                 value={backtestSymbol}
                 onChange={(e) => setBacktestSymbol(e.target.value)}
-                className="w-full bg-slate-900 border border-slate-800 text-slate-100 rounded-lg px-2 py-1.5 font-bold font-mono text-xs"
+                aria-label="Backtest Symbol"
+                className="bg-slate-900 border border-slate-800 text-slate-200 rounded-lg px-2 py-1.5"
               >
-                <optgroup label="Forex Majors (6)">
-                  <option value="EURUSD#">EURUSD# (EUR/USD)</option>
-                  <option value="USDJPY#">USDJPY# (USD/JPY)</option>
-                  <option value="GBPUSD#">GBPUSD# (GBP/USD)</option>
-                  <option value="USDCAD#">USDCAD# (USD/CAD)</option>
-                  <option value="AUDUSD#">AUDUSD# (AUD/USD)</option>
-                  <option value="GBPJPY#">GBPJPY# (GBP/JPY)</option>
-                </optgroup>
-                <optgroup label="Commodities & Energy (4)">
-                  <option value="GOLD#">GOLD# (Spot Gold 100 oz)</option>
-                  <option value="SILVER#">SILVER# (Spot Silver 5000 oz)</option>
-                  <option value="OILCash#">OILCash# (WTI Crude Oil)</option>
-                  <option value="BRENTCash#">BRENTCash# (Brent Crude)</option>
-                </optgroup>
-                <optgroup label="Crypto 24/7 CFDs (4)">
-                  <option value="BTCUSD#">BTCUSD# (Bitcoin CFD)</option>
-                  <option value="ETHUSD#">ETHUSD# (Ethereum CFD)</option>
-                  <option value="SOLUSD#">SOLUSD# (Solana CFD)</option>
-                  <option value="XRPUSD#">XRPUSD# (Ripple CFD)</option>
-                </optgroup>
+                {INSTRUMENTS.map((inst) => (
+                  <option key={inst.symbol} value={inst.symbol}>
+                    {inst.symbol}
+                  </option>
+                ))}
               </select>
-            </div>
-
-            <div>
-              <label className="text-slate-400 block mb-0.5">Timeframe</label>
               <select
                 value={backtestTf}
                 onChange={(e) => setBacktestTf(e.target.value)}
-                className="w-full bg-slate-900 border border-slate-800 text-slate-100 rounded-lg px-2 py-1.5 font-mono text-xs"
+                aria-label="Backtest Timeframe"
+                className="bg-slate-900 border border-slate-800 text-slate-200 rounded-lg px-2 py-1.5"
               >
-                <option value="M1">M1 (1 Minute)</option>
-                <option value="M5">M5 (5 Minutes)</option>
-                <option value="M15">M15 (15 Minutes)</option>
-                <option value="M30">M30 (30 Minutes)</option>
-                <option value="H1">H1 (1 Hour)</option>
-                <option value="H4">H4 (4 Hours)</option>
-                <option value="D1">D1 (Daily)</option>
+                <option value="M5">M5</option>
+                <option value="M15">M15</option>
+                <option value="H1">H1</option>
+                <option value="H4">H4</option>
               </select>
-            </div>
-
-            <div>
-              <label className="text-slate-400 block mb-0.5">Mode</label>
               <select
-                value={testMode}
-                onChange={(e) => setTestMode(e.target.value)}
-                className="w-full bg-slate-900 border border-slate-800 text-slate-100 rounded-lg px-2 py-1.5"
+                value={combineMode}
+                onChange={(e) => setCombineMode(e.target.value)}
+                aria-label="Backtest Combine Mode"
+                className="bg-slate-900 border border-slate-800 text-slate-200 rounded-lg px-2 py-1.5"
               >
-                <option value="ACCOUNT_100">$100 Realistic Account</option>
-                <option value="PER_TRADE_100">$100 Per-Trade</option>
+                <option value="STRATEGY_ONLY">Strategy Only</option>
+                <option value="STRATEGY_AS_TRIGGER">Strategy + AI Gates</option>
+                <option value="STRATEGY_AS_FILTER">Strategy as Filter</option>
+                <option value="AI_RULES_ONLY">AI Rules Only</option>
               </select>
-            </div>
-
-            <div>
-              <label className="text-slate-400 block mb-0.5">Bars Count</label>
               <input
                 type="number"
                 min={100}
-                max={1500}
+                max={5000}
+                step={50}
                 value={barsCount}
-                onChange={(e) => setBarsCount(parseInt(e.target.value))}
-                className="w-full bg-slate-900 border border-slate-800 text-slate-100 rounded-lg px-2 py-1.5"
+                onChange={(e) => setBarsCount(Math.max(100, Math.min(5000, parseInt(e.target.value, 10) || 500)))}
+                title="Number of real historical bars to backtest"
+                className="bg-slate-900 border border-slate-800 text-slate-200 rounded-lg px-2 py-1.5 text-center"
               />
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                disabled={isRunningBacktest}
+                onClick={handleRunBacktest}
+                className="flex-1 flex items-center justify-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-slate-950 font-bold rounded-lg text-xs shadow transition disabled:opacity-50"
+              >
+                <Play className="w-3.5 h-3.5" />
+                <span>{isRunningBacktest ? "Running Backtest..." : "Run Backtest"}</span>
+              </button>
+              {backtestResult && (
+                <button
+                  onClick={() => setShowSaveModal(true)}
+                  className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-cyan-300 border border-cyan-700/60 font-bold rounded-lg text-xs transition"
+                >
+                  <BookmarkPlus className="w-3.5 h-3.5" />
+                  <span>Save Snapshot</span>
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* Right: Autonomous AI Strategy Lab (7 cols) — Replaces legacy $100 Strategy Tester */}
+        <div className="lg:col-span-7">
+          <AIResearchPanel onLifecycleChanged={fetchSavedVault} />
+        </div>
+      </div>
+
+      {/* Sandbox Backtest KPI Summary Card */}
+      {backtestResult && (
+        <div className="bg-[#121824] border border-slate-800 rounded-xl p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2">
+            <div className="flex items-center gap-2">
+              <BarChart2 className="w-4 h-4 text-emerald-400" />
+              <h3 className="font-bold text-white text-xs uppercase tracking-wider font-mono">
+                Sandbox Backtest Result · {backtestResult.symbol} {backtestResult.timeframe} ({backtestResult.combine_mode || combineMode})
+              </h3>
+              {Number(backtestResult.total_trades ?? 0) < 100 && (
+                <span className="px-1.5 py-0.5 rounded bg-amber-950/70 border border-amber-700/60 text-amber-300 text-[9px] font-mono font-bold">
+                  INSUFFICIENT EVIDENCE ({backtestResult.total_trades ?? 0}/100t)
+                </span>
+              )}
+            </div>
+            <span className="text-[10px] font-mono text-slate-400">
+              {backtestResult.replay_mode_label || "deterministic"} · {backtestResult.bars_tested ?? barsCount} real bars
+            </span>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2 font-mono text-xs">
+            <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-2">
+              <div className="text-[9px] text-slate-500 uppercase">Net PnL</div>
+              <div className={`font-bold ${Number(backtestResult.net_pnl_usd || 0) >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                {fmtUsd(backtestResult.net_pnl_usd, true)}
+              </div>
+            </div>
+            <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-2">
+              <div className="text-[9px] text-slate-500 uppercase">Net ROI</div>
+              <div className={`font-bold ${Number(backtestResult.net_roi_pct || 0) >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                {fmtPct(backtestResult.net_roi_pct, true)}
+              </div>
+            </div>
+            <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-2">
+              <div className="text-[9px] text-slate-500 uppercase">Trades</div>
+              <div className="font-bold text-white">{backtestResult.total_trades ?? 0}</div>
+            </div>
+            <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-2">
+              <div className="text-[9px] text-slate-500 uppercase">Win Rate</div>
+              <div className="font-bold text-slate-200">{fmtPct(backtestResult.win_rate_pct)}</div>
+            </div>
+            <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-2">
+              <div className="text-[9px] text-slate-500 uppercase">Profit Factor</div>
+              <div className="font-bold text-cyan-300">
+                {fmtPf(backtestResult.profit_factor, Number(backtestResult.total_trades ?? 0))}
+              </div>
+            </div>
+            <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-2">
+              <div className="text-[9px] text-slate-500 uppercase">Expectancy</div>
+              <div className={`font-bold ${Number(backtestResult.expectancy_r || 0) >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                {Number(backtestResult.expectancy_r || 0) >= 0 ? "+" : ""}
+                {Number(backtestResult.expectancy_r || 0).toFixed(3)}R
+              </div>
+            </div>
+            <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-2">
+              <div className="text-[9px] text-slate-500 uppercase">Max DD</div>
+              <div className="font-bold text-rose-400">{fmtPct(backtestResult.max_dd_pct)}</div>
             </div>
           </div>
 
-          {/* Run Backtest Button */}
-          <button
-            disabled={isRunningBacktest}
-            onClick={handleRunBacktest}
-            className="w-full py-2 bg-emerald-600 hover:bg-emerald-500 text-white font-bold rounded-lg text-xs shadow-lg transition flex items-center justify-center gap-2 disabled:opacity-50"
-          >
-            <Play className="w-4 h-4 fill-current" />
-            <span>{isRunningBacktest ? "Simulating Bar-by-Bar with MT5..." : "Run $100 Backtest"}</span>
-          </button>
-
-          {/* Backtest Results Panel */}
-          {backtestResult && (
-            <div className="bg-slate-900/90 rounded-xl p-3 border border-slate-800 space-y-2.5 text-xs">
-              <div className="font-bold text-white flex items-center justify-between border-b border-slate-800 pb-2">
-                <span className="flex items-center gap-1.5">
-                  <span className="text-emerald-400">●</span>
-                  <span>Results: {backtestResult.symbol} ({backtestResult.timeframe})</span>
-                </span>
-                <span
-                  className={`font-mono font-bold text-sm ${
-                    backtestResult.net_pnl_usd >= 0 ? "text-emerald-400" : "text-red-400"
-                  }`}
-                >
-                  {fmtUsd(backtestResult.net_pnl_usd, true)} ({fmtPct(backtestResult.net_roi_pct, true)})
-                </span>
-              </div>
-
-              {/* 6-Card KPI Grid */}
-              <div className="grid grid-cols-3 gap-1.5 text-center">
-                <div className="bg-slate-950 p-1.5 rounded-lg border border-slate-800/60">
-                  <div className="text-[9px] text-slate-400 uppercase">Trades (W/L)</div>
-                  <div className="font-bold text-slate-100 font-mono">
-                    {backtestResult.total_trades} ({backtestResult.win_trades}W/{backtestResult.loss_trades}L)
-                  </div>
-                </div>
-                <div className="bg-slate-950 p-1.5 rounded-lg border border-slate-800/60">
-                  <div className="text-[9px] text-slate-400 uppercase">Win Rate</div>
-                  <div className="font-bold text-emerald-400 font-mono">{fmtPct(backtestResult.win_rate_pct)}</div>
-                </div>
-                <div className="bg-slate-950 p-1.5 rounded-lg border border-slate-800/60">
-                  <div className="text-[9px] text-slate-400 uppercase">Profit Factor</div>
-                  <div className="font-bold text-blue-400 font-mono">{backtestResult.profit_factor}</div>
-                </div>
-                <div className="bg-slate-950 p-1.5 rounded-lg border border-slate-800/60">
-                  <div className="text-[9px] text-slate-400 uppercase">Max DD</div>
-                  <div className="font-bold text-red-400 font-mono">{fmtPct(backtestResult.max_dd_pct)}</div>
-                </div>
-                <div className="bg-slate-950 p-1.5 rounded-lg border border-slate-800/60">
-                  <div className="text-[9px] text-slate-400 uppercase">Avg R-Mult</div>
-                  <div className="font-bold text-slate-200 font-mono">{backtestResult.average_r_multiple}R</div>
-                </div>
-                <div className="bg-slate-950 p-1.5 rounded-lg border border-slate-800/60">
-                  <div className="text-[9px] text-slate-400 uppercase">Ending Equity</div>
-                  <div className="font-bold text-emerald-300 font-mono">
-                    {fmtUsd(100.0 + backtestResult.net_pnl_usd)}
-                  </div>
-                </div>
-              </div>
-
-              {/* Mini SVG Equity Curve */}
-              {renderMiniEquityCurve(backtestResult.equity_curve)}
-
-              {/* XM Fee Breakdown */}
-              <div className="bg-slate-950 p-2.5 rounded-lg border border-slate-800/60 space-y-0.5 font-mono text-[10px]">
-                <div className="text-[9px] text-slate-400 font-sans font-bold uppercase mb-1">
-                  XM Global Brokerage Friction
-                </div>
-                <div className="flex justify-between text-slate-300">
-                  <span>Gross PnL:</span>
-                  <span>{fmtUsd(backtestResult.gross_pnl_usd, true)}</span>
-                </div>
-                <div className="flex justify-between text-amber-400">
-                  <span>Bid/Ask Spread Cost:</span>
-                  <span>-{fmtUsd(backtestResult.spread_cost_usd)}</span>
-                </div>
-                <div className="flex justify-between text-amber-400">
-                  <span>Overnight Swap (3x Wed):</span>
-                  <span>-{fmtUsd(backtestResult.swap_cost_usd)}</span>
-                </div>
-                <div className="flex justify-between text-slate-400">
-                  <span>Commission:</span>
-                  <span>-{fmtUsd(backtestResult.commission_cost_usd)}</span>
-                </div>
-              </div>
-
-              {/* Action: Save Strategy + PnL Snapshot Button */}
-              <button
-                onClick={() => setShowSaveModal(true)}
-                className="w-full py-2 bg-blue-600 hover:bg-blue-500 text-white font-bold rounded-lg text-xs shadow transition flex items-center justify-center gap-1.5"
-              >
-                <BookmarkPlus className="w-4 h-4" />
-                <span>💾 Save Strategy + PnL Snapshot to Vault</span>
-              </button>
+          {(!backtestResult.trades || backtestResult.trades.length === 0) && (
+            <div className="text-[11px] font-mono text-slate-400 bg-slate-950/60 border border-slate-800/80 rounded-lg p-2.5 text-center">
+              0 trades triggered on {backtestResult.symbol} {backtestResult.timeframe} across the tested real bars.
             </div>
           )}
         </div>
-      </div>
+      )}
+
+      {/* Trade-by-Trade Backtest Log Table */}
+      {backtestResult?.trades && backtestResult.trades.length > 0 && (
+        <div className="bg-[#121824] border border-slate-800 rounded-xl p-4 space-y-2">
+          <div className="flex items-center justify-between border-b border-slate-800 pb-2">
+            <h3 className="font-bold text-white text-xs uppercase tracking-wider">
+              Backtest Trade Log ({backtestResult.trades.length} Executions · {backtestResult.replay_mode_label || "deterministic"})
+            </h3>
+            <span className="text-[11px] font-mono text-slate-400">
+              Avg Hold: {backtestResult.avg_hold_minutes ?? 0}m · Expectancy: {backtestResult.expectancy_r ?? 0}R
+            </span>
+          </div>
+          <div className="overflow-x-auto max-h-64 overflow-y-auto">
+            <table className="w-full text-left text-[11px] font-mono text-slate-300">
+              <thead className="bg-slate-900/90 text-[10px] text-slate-400 uppercase sticky top-0">
+                <tr>
+                  <th className="py-1.5 px-2">#</th>
+                  <th className="py-1.5 px-2">Dir</th>
+                  <th className="py-1.5 px-2">Lots</th>
+                  <th className="py-1.5 px-2">Entry</th>
+                  <th className="py-1.5 px-2">Exit</th>
+                  <th className="py-1.5 px-2">R-Mult</th>
+                  <th className="py-1.5 px-2">Hold</th>
+                  <th className="py-1.5 px-2">Reason</th>
+                  <th className="py-1.5 px-2 text-right">Net PnL</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/60">
+                {backtestResult.trades.map((tr: any) => (
+                  <tr key={tr.trade_id} className="hover:bg-slate-900/40">
+                    <td className="py-1.5 px-2 text-slate-500">{tr.trade_id}</td>
+                    <td className={`py-1.5 px-2 font-bold ${tr.direction === "BUY" ? "text-emerald-400" : "text-rose-400"}`}>
+                      {tr.direction}
+                    </td>
+                    <td className="py-1.5 px-2">{tr.lots}</td>
+                    <td className="py-1.5 px-2">{tr.entry_price}</td>
+                    <td className="py-1.5 px-2">{tr.exit_price}</td>
+                    <td className={`py-1.5 px-2 ${tr.r_multiple >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                      {tr.r_multiple}R
+                    </td>
+                    <td className="py-1.5 px-2 text-slate-400">{tr.hold_minutes ?? 0}m</td>
+                    <td className="py-1.5 px-2 text-slate-300">{tr.exit_reason}</td>
+                    <td className={`py-1.5 px-2 text-right font-bold ${tr.net_pnl >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                      {fmtUsd(tr.net_pnl, true)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* Apply-to-Live Confirmation Modal */}
+      {showApplyConfirm && backtestResult && (
+        <div className="fixed inset-0 bg-black/80 backdrop-blur-xs flex items-center justify-center z-50 p-4">
+          <div className="bg-[#121824] border border-emerald-700/70 rounded-xl max-w-md w-full p-4 space-y-3">
+            <h4 className="font-bold text-white text-sm flex items-center gap-2">
+              <Zap className="w-4 h-4 text-emerald-400" />
+              <span>Confirm Apply Strategy to Live Bot</span>
+            </h4>
+            <div className="text-xs text-slate-300 space-y-2">
+              <p>
+                Assign <strong className="text-white">{strategyName}</strong> to{" "}
+                <strong className="text-blue-400 font-mono">{backtestSymbol}</strong> after reviewing empirical backtest metrics:
+              </p>
+              <div className="grid grid-cols-3 gap-2 bg-slate-950 p-2 rounded-lg font-mono text-[11px]">
+                <div>Net: <span className={backtestResult.net_pnl_usd >= 0 ? "text-emerald-400" : "text-rose-400"}>{fmtUsd(backtestResult.net_pnl_usd, true)}</span></div>
+                <div>PF: <span className="text-blue-300">{backtestResult.profit_factor}</span></div>
+                <div>DD: <span className="text-rose-400">{fmtPct(backtestResult.max_dd_pct)}</span></div>
+              </div>
+              <div className="flex items-center gap-2 pt-1">
+                <span className="text-slate-400">Bot Slot:</span>
+                <button
+                  onClick={() => setApplySlot("SCALP")}
+                  className={`px-2.5 py-1 rounded text-xs font-bold ${applySlot === "SCALP" ? "bg-amber-600 text-white" : "bg-slate-800 text-slate-300"}`}
+                >
+                  SCALP
+                </button>
+                <button
+                  onClick={() => setApplySlot("SWING")}
+                  className={`px-2.5 py-1 rounded text-xs font-bold ${applySlot === "SWING" ? "bg-purple-600 text-white" : "bg-slate-800 text-slate-300"}`}
+                >
+                  SWING
+                </button>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-800">
+              <button
+                onClick={() => setShowApplyConfirm(false)}
+                className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-xs font-semibold"
+              >
+                Cancel
+              </button>
+              <button
+                disabled={isApplyingLive}
+                onClick={handleConfirmApplyToLive}
+                className="px-4 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-bold"
+              >
+                {isApplyingLive ? "Applying..." : "Confirm & Assign"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Save Snapshot Modal */}
       {showSaveModal && (
@@ -754,15 +973,17 @@ export const StrategyLabTab: React.FC<StrategyLabTabProps> = ({
         </div>
       )}
 
-      {/* Bottom Section: Saved Strategies & Tested PnL Vault (Leaderboard Table) */}
-      <div className="bg-[#121824] border border-slate-800 rounded-xl p-4 space-y-4">
-        <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+      {/* Bottom Section: Unified Saved Strategies List (Merged Saved Strategies + Backtest Snapshots) */}
+      <div className="bg-[#121824] border border-slate-800 rounded-xl p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
           <div className="flex items-center gap-2">
             <Trophy className="w-5 h-5 text-amber-400" />
             <div>
-              <h3 className="font-bold text-white text-sm">SAVED STRATEGIES & TESTED PNL VAULT</h3>
+              <h3 className="font-bold text-white text-sm">
+                SAVED STRATEGIES ({savedStrategiesList.length + savedVault.length})
+              </h3>
               <p className="text-[11px] text-slate-400">
-                Persistent MySQL Leaderboard ({savedStrategiesList.length} Verified Strategies | {savedVault.length} Snapshots). Rank, compare empirical scorecards, and deploy directly to live scanner bots.
+                Single merged list of saved strategies &amp; backtest snapshots. Only ≥100-trade factory-validated candidates can be sent to SHADOW (LIVE strictly via manual approval gate).
               </p>
             </div>
           </div>
@@ -770,205 +991,161 @@ export const StrategyLabTab: React.FC<StrategyLabTabProps> = ({
             onClick={fetchSavedVault}
             className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg transition"
           >
-            Refresh Vault
+            Refresh List
           </button>
         </div>
 
-        {/* Institutional Strategy Cards Grid */}
-        {savedStrategiesList.length > 0 && (
-          <div className="space-y-2">
-            <div className="text-[11px] font-mono font-bold text-slate-400 uppercase tracking-wider flex items-center gap-1.5">
-              <span>Verified Institutional Strategies</span>
-              <span className="text-slate-600">({savedStrategiesList.length})</span>
-            </div>
-            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3">
-              {savedStrategiesList.map((item) => {
-                const isPositive = (item.tested_net_pnl || 0) >= 0;
-                return (
-                  <div
-                    key={item.id}
-                    className="bg-[#0a0f18] border border-slate-800/80 hover:border-slate-700 rounded-xl p-3 flex flex-col justify-between shadow-lg relative group transition"
-                  >
-                    <div>
-                      {/* Header: Title + Mode + Live Badge */}
-                      <div className="flex items-start justify-between gap-2 mb-2">
-                        <div className="min-w-0">
-                          <h4 className="font-bold text-white text-xs leading-snug truncate" title={item.name}>
-                            {item.name}
-                          </h4>
-                          <div className="flex items-center gap-1.5 mt-1">
-                            <span className={`px-1.5 py-0.5 text-[9px] font-mono font-bold rounded uppercase ${
-                              item.mode === "SCALP"
-                                ? "bg-amber-950/80 text-amber-300 border border-amber-800/60"
-                                : item.mode === "SWING"
-                                ? "bg-purple-950/80 text-purple-300 border border-purple-800/60"
-                                : "bg-blue-950/80 text-blue-300 border border-blue-800/60"
-                            }`}>
-                              {item.mode}
-                            </span>
-                            <span className="text-[10px] text-slate-500 font-mono">
-                              {item.planning_tf} → {item.execution_tf}
-                            </span>
-                          </div>
-                        </div>
-
-                        {item.is_active_live && (
-                          <span className="flex items-center gap-1 px-1.5 py-0.5 bg-emerald-950/80 border border-emerald-700/80 text-emerald-300 text-[9px] font-mono font-bold rounded shrink-0">
-                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                            <span>LIVE</span>
-                          </span>
-                        )}
-                      </div>
-
-                      {/* Target Symbols Badges */}
-                      {item.symbols && item.symbols.length > 0 && (
-                        <div className="flex flex-wrap gap-1 mb-2.5">
-                          {item.symbols.slice(0, 4).map((s: string) => (
-                            <span key={s} className="px-1 py-0.2 bg-slate-900 border border-slate-800 text-slate-300 text-[9px] font-mono rounded">
-                              {s}
-                            </span>
-                          ))}
-                          {item.symbols.length > 4 && (
-                            <span className="text-[9px] text-slate-500 font-mono self-center">
-                              +{item.symbols.length - 4}
-                            </span>
-                          )}
-                        </div>
-                      )}
-
-                      {/* 4-Metric Scorecard Grid */}
-                      <div className="grid grid-cols-2 gap-1.5 bg-slate-900/60 rounded-lg p-2 border border-slate-800/60 font-mono text-[11px] mb-3">
-                        <div>
-                          <div className="text-[9px] text-slate-500 uppercase">Tested Net PnL</div>
-                          <div className={`font-bold ${isPositive ? "text-emerald-400" : "text-rose-400"}`}>
-                            {fmtUsd(item.tested_net_pnl, true)}
-                          </div>
-                        </div>
-                        <div>
-                          <div className="text-[9px] text-slate-500 uppercase">Profit Factor</div>
-                          <div className="font-bold text-cyan-300">
-                            {Number(item.profit_factor).toFixed(2)}
-                          </div>
-                        </div>
-                        <div>
-                          <div className="text-[9px] text-slate-500 uppercase">Win Rate</div>
-                          <div className="font-bold text-slate-200">
-                            {fmtPct(item.win_rate_pct)}
-                          </div>
-                        </div>
-                        <div>
-                          <div className="text-[9px] text-slate-500 uppercase">Max DD / R</div>
-                          <div className="font-bold text-slate-300 text-[10px]">
-                            <span className="text-rose-400">{fmtPct(item.max_drawdown_pct)}</span>
-                            <span className="text-slate-600 mx-1">|</span>
-                            <span className="text-emerald-400">+{Number(item.total_r).toFixed(1)}R</span>
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* Actions */}
-                    <div className="flex items-center gap-1.5 pt-2 border-t border-slate-800/80">
-                      <button
-                        onClick={() => handleDeployToLive(item)}
-                        disabled={deployingId === item.id}
-                        className="flex-1 py-1 px-2 bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-bold rounded transition flex items-center justify-center gap-1 disabled:opacity-50"
-                      >
-                        <Zap className="w-3 h-3" />
-                        <span>{deployingId === item.id ? "Deploying..." : "Deploy Live"}</span>
-                      </button>
-                      <button
-                        onClick={() => handleLoadVaultStrategy(item)}
-                        className="py-1 px-2 bg-slate-800 hover:bg-slate-700 text-slate-200 text-[10px] font-bold rounded transition"
-                        title="Load into Python Editor"
-                      >
-                        Load Lab
-                      </button>
-                      <button
-                        onClick={() => handleDeleteSavedStrategy(item.id)}
-                        className="p-1 hover:text-rose-400 text-slate-500 transition rounded"
-                        title="Delete from Vault"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        )}
-
-        {savedVault.length === 0 ? (
+        {savedStrategiesList.length === 0 && savedVault.length === 0 ? (
           <div className="text-slate-500 text-xs py-8 text-center">
-            No saved strategy snapshots in the vault yet. Run a $100 backtest above and click "💾 Save Strategy + PnL Snapshot" to bookmark it here.
+            No saved strategies or snapshots yet. Run trials in AI Auto-Research above — validated combinations with ≥100 trades can be promoted to SHADOW via PromotionManager.
           </div>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs text-slate-300">
               <thead className="bg-slate-900/80 text-[10px] text-slate-400 uppercase font-mono border-b border-slate-800">
                 <tr>
-                  <th className="py-2 px-3">Rank</th>
-                  <th className="py-2 px-3">Strategy / Label</th>
-                  <th className="py-2 px-3">Symbol</th>
-                  <th className="py-2 px-3">TF</th>
-                  <th className="py-2 px-3">Mode</th>
+                  <th className="py-2 px-3">Evidence / Rank</th>
+                  <th className="py-2 px-3">Strategy</th>
+                  <th className="py-2 px-3">Scope / TF</th>
+                  <th className="py-2 px-3">Lifecycle</th>
                   <th className="py-2 px-3">Net PnL</th>
-                  <th className="py-2 px-3">Net ROI</th>
                   <th className="py-2 px-3">Win Rate</th>
                   <th className="py-2 px-3">P.Factor</th>
                   <th className="py-2 px-3">Max DD</th>
-                  <th className="py-2 px-3">Fees</th>
                   <th className="py-2 px-3 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/60 font-mono text-[11px]">
-                {savedVault.map((item, idx) => {
-                  const isPositive = item.net_pnl_usd >= 0;
+                {savedStrategiesList.map((item) => {
+                  const isPositive = (item.tested_net_pnl || 0) >= 0;
+                  const sampleTrades = Number(item.sample_trades_count ?? 0);
+                  const insuff = Boolean(item.insufficient_evidence) || sampleTrades < 100;
+                  const lifecycleStage = item.lifecycle_stage ? String(item.lifecycle_stage).toUpperCase() : null;
+                  const isVerifiedLive = lifecycleStage === "LIVE" || lifecycleStage === "LIVE_SMALL";
+                  const canSendToShadow = !insuff && Boolean(item.can_promote);
                   return (
-                    <tr key={item.id} className="hover:bg-slate-900/40 transition">
-                      <td className="py-2.5 px-3 font-bold text-slate-400">#{idx + 1}</td>
-                      <td className="py-2.5 px-3 font-sans font-bold text-white max-w-[200px] truncate">
-                        {item.custom_label}
+                    <tr key={`ss-${item.id}`} className="hover:bg-slate-900/40 transition">
+                      <td className="py-2.5 px-3">
+                        {insuff ? (
+                          <span className="px-1.5 py-0.5 rounded bg-amber-950/60 border border-amber-700/60 text-amber-300 text-[9px] font-bold">
+                            INSUFFICIENT ({sampleTrades}/100)
+                          </span>
+                        ) : (
+                          <span className="font-bold text-cyan-300">#{item.rank ?? "-"} · {sampleTrades}t</span>
+                        )}
                       </td>
-                      <td className="py-2.5 px-3 font-bold text-blue-400">{item.symbol}</td>
-                      <td className="py-2.5 px-3">{item.timeframe}</td>
-                      <td className="py-2.5 px-3 text-slate-400 text-[10px]">{item.test_mode}</td>
-                      <td className={`py-2.5 px-3 font-bold ${isPositive ? "text-emerald-400" : "text-red-400"}`}>
-                        {fmtUsd(item.net_pnl_usd, true)}
+                      <td className="py-2.5 px-3 font-sans">
+                        <div className="font-bold text-white max-w-[220px] truncate" title={item.name}>
+                          {item.name}
+                        </div>
+                        <span className="text-[9px] font-mono text-slate-500">Saved Strategy · {item.mode}</span>
                       </td>
-                      <td className={`py-2.5 px-3 font-bold ${isPositive ? "text-emerald-400" : "text-red-400"}`}>
-                        {fmtPct(item.net_roi_pct, true)}
+                      <td className="py-2.5 px-3 text-[10px] text-slate-300">
+                        <span className="text-blue-400 font-bold">
+                          {Array.isArray(item.symbols) && item.symbols.length > 0 ? item.symbols.slice(0, 2).join(", ") : "MULTI"}
+                        </span>{" "}
+                        · {item.planning_tf}→{item.execution_tf}
+                      </td>
+                      <td className="py-2.5 px-3">
+                        {isVerifiedLive ? (
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 bg-emerald-950/80 border border-emerald-700/80 text-emerald-300 text-[9px] font-bold rounded">
+                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                            {lifecycleStage}
+                          </span>
+                        ) : lifecycleStage ? (
+                          <span className="px-1.5 py-0.5 bg-slate-900 border border-slate-700 text-cyan-300 text-[9px] font-bold rounded">
+                            {lifecycleStage}
+                          </span>
+                        ) : (
+                          <span className="text-slate-600 text-[9px]">UNVALIDATED</span>
+                        )}
+                      </td>
+                      <td className={`py-2.5 px-3 font-bold ${isPositive ? "text-emerald-400" : "text-rose-400"}`}>
+                        {fmtUsd(item.tested_net_pnl, true)}
                       </td>
                       <td className="py-2.5 px-3 text-slate-200">{fmtPct(item.win_rate_pct)}</td>
-                      <td className="py-2.5 px-3 text-blue-300">{item.profit_factor}</td>
-                      <td className="py-2.5 px-3 text-red-400">{fmtPct(item.max_dd_pct)}</td>
-                      <td className="py-2.5 px-3 text-amber-400/90 text-[10px]">
-                        -{fmtUsd((item.spread_cost_usd || 0) + (item.swap_cost_usd || 0))}
+                      <td className="py-2.5 px-3 text-cyan-300">{fmtPf(item.profit_factor, sampleTrades)}</td>
+                      <td className="py-2.5 px-3 text-rose-400">{fmtPct(item.max_drawdown_pct)}</td>
+                      <td className="py-2.5 px-3 text-right space-x-1 font-sans whitespace-nowrap">
+                        <button
+                          onClick={() => handleSendToShadow(item)}
+                          disabled={deployingId === item.id || !canSendToShadow}
+                          title={
+                            insuff
+                              ? "Blocked: requires >= 100 validated trades"
+                              : !item.combination_id
+                              ? "Run through Strategy Factory first"
+                              : "Promote to signal-only SHADOW via PromotionManager"
+                          }
+                          className="px-2 py-0.5 bg-cyan-700 hover:bg-cyan-600 text-white text-[10px] font-bold rounded disabled:opacity-35 disabled:cursor-not-allowed inline-flex items-center gap-1"
+                        >
+                          <ShieldCheck className="w-3 h-3" />
+                          <span>{deployingId === item.id ? "Sending..." : "Send to SHADOW"}</span>
+                        </button>
+                        <button
+                          onClick={() => handleLoadVaultStrategy(item)}
+                          className="px-2 py-0.5 bg-slate-800 hover:bg-slate-700 text-slate-200 text-[10px] font-bold rounded"
+                        >
+                          Load
+                        </button>
+                        <button
+                          onClick={() => handleDeleteSavedStrategy(item.id)}
+                          className="p-1 hover:text-rose-400 text-slate-500 transition inline-flex items-center"
+                          title="Delete Strategy"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
                       </td>
-                      <td className="py-2.5 px-3 text-right space-x-1 font-sans">
+                    </tr>
+                  );
+                })}
+
+                {savedVault.map((item) => {
+                  const isPositive = item.net_pnl_usd >= 0;
+                  const tradesN = Number(item.total_trades ?? 0);
+                  const insuff = Boolean(item.insufficient_evidence) || tradesN < 100;
+                  return (
+                    <tr key={`sv-${item.id}`} className="hover:bg-slate-900/40 transition">
+                      <td className="py-2.5 px-3">
+                        {insuff ? (
+                          <span className="px-1.5 py-0.5 rounded bg-amber-950/60 border border-amber-700/60 text-amber-300 text-[9px] font-bold">
+                            INSUFFICIENT ({tradesN}/100)
+                          </span>
+                        ) : (
+                          <span className="font-bold text-slate-300">#{item.rank ?? "-"} · {tradesN}t</span>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-3 font-sans">
+                        <div className="font-bold text-white max-w-[220px] truncate" title={item.custom_label}>
+                          {item.custom_label}
+                        </div>
+                        <span className="text-[9px] font-mono text-slate-500">Backtest Snapshot · {item.test_mode}</span>
+                      </td>
+                      <td className="py-2.5 px-3 text-[10px]">
+                        <span className="font-bold text-blue-400">{item.symbol}</span> · {item.timeframe}
+                      </td>
+                      <td className="py-2.5 px-3">
+                        <span className="px-1.5 py-0.5 bg-slate-900 border border-slate-800 text-slate-400 text-[9px] rounded">
+                          SNAPSHOT
+                        </span>
+                      </td>
+                      <td className={`py-2.5 px-3 font-bold ${isPositive ? "text-emerald-400" : "text-rose-400"}`}>
+                        {fmtUsd(item.net_pnl_usd, true)}
+                      </td>
+                      <td className="py-2.5 px-3 text-slate-200">{fmtPct(item.win_rate_pct)}</td>
+                      <td className="py-2.5 px-3 text-blue-300">{fmtPf(item.profit_factor, tradesN)}</td>
+                      <td className="py-2.5 px-3 text-rose-400">{fmtPct(item.max_dd_pct)}</td>
+                      <td className="py-2.5 px-3 text-right space-x-1 font-sans whitespace-nowrap">
                         <button
                           onClick={() => handleLoadVaultCode(item)}
                           className="px-2 py-0.5 bg-slate-800 hover:bg-slate-700 text-slate-200 text-[10px] font-bold rounded"
                         >
-                          Load in Editor
-                        </button>
-                        <button
-                          onClick={() => handleAssignPairStrategy(item.symbol, item.strategy_id || item.id, "SCALP")}
-                          className="px-2 py-0.5 bg-emerald-950 text-emerald-400 hover:bg-emerald-900 border border-emerald-800 text-[10px] font-bold rounded"
-                        >
-                          Assign Scalp
-                        </button>
-                        <button
-                          onClick={() => handleAssignPairStrategy(item.symbol, item.strategy_id || item.id, "SWING")}
-                          className="px-2 py-0.5 bg-blue-950 text-blue-400 hover:bg-blue-900 border border-blue-800 text-[10px] font-bold rounded"
-                        >
-                          Assign Swing
+                          Load
                         </button>
                         <button
                           onClick={() => handleDeleteVaultItem(item.id)}
-                          className="p-1 hover:text-red-400 text-slate-500 transition inline-flex items-center"
-                          title="Delete from Vault"
+                          className="p-1 hover:text-rose-400 text-slate-500 transition inline-flex items-center"
+                          title="Delete Snapshot"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>
@@ -981,6 +1158,8 @@ export const StrategyLabTab: React.FC<StrategyLabTabProps> = ({
           </div>
         )}
       </div>
+      </>
+      )}
     </div>
   );
 };

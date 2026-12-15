@@ -37,10 +37,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const toast = useToast();
   const [activeTab, setActiveTab] = useState<"ACCOUNTS" | "AI" | "RISK" | "TELEGRAM" | "DIAG" | "DATABASE">("ACCOUNTS");
 
-  // Account Form
+  // Account Form (strictly populated from Settings in MySQL — zero hardcoded credentials)
   const [accountType, setAccountType] = useState<"DEMO" | "LIVE">("DEMO");
   const [loginId, setLoginId] = useState("");
-  const [serverName, setServerName] = useState("XMGlobal-MT5 9");
+  const [serverName, setServerName] = useState("");
   const [password, setPassword] = useState("");
   const [hasStoredPassword, setHasStoredPassword] = useState(false);
   const [terminalPath, setTerminalPath] = useState(
@@ -52,18 +52,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   // Gemini AI Form
   const [geminiApiKey, setGeminiApiKey] = useState("");
+  const [showGeminiKey, setShowGeminiKey] = useState(false);
   const [hasStoredGeminiKey, setHasStoredGeminiKey] = useState(false);
   const [geminiModel, setGeminiModel] = useState("gemini-3.8-flash");
   const [isSavingAI, setIsSavingAI] = useState(false);
   const [isTestingGemini, setIsTestingGemini] = useState(false);
   const [geminiTestStatus, setGeminiTestStatus] = useState<string | null>(null);
 
-  // Risk Locks
+  // Risk Locks & Phase 6.1/6.2 Paper/Kill-Switch Controls
   const [scalpRiskPct, setScalpRiskPct] = useState(0.5);
   const [swingRiskPct, setSwingRiskPct] = useState(1.0);
   const [maxMarginUsagePct, setMaxMarginUsagePct] = useState(18.0);
   const [dailyDDPct, setDailyDDPct] = useState(2.5);
   const [weeklyDDPct, setWeeklyDDPct] = useState(5.0);
+  const [paperTradingEnabled, setPaperTradingEnabled] = useState(false);
+  const [killDisconnectSec, setKillDisconnectSec] = useState(120);
+  const [killMaxLosses, setKillMaxLosses] = useState(4);
 
   // Telegram
   const [telegramToken, setTelegramToken] = useState("");
@@ -90,8 +94,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   useEffect(() => {
     if (isOpen) {
       loadSettings();
-      loadAccount(accountType);
       loadDbStatus();
+    }
+  }, [isOpen]);
+
+  useEffect(() => {
+    if (isOpen) {
+      loadAccount(accountType);
     }
   }, [isOpen, accountType]);
 
@@ -178,6 +187,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setMaxMarginUsagePct(data.max_margin_usage_pct ?? 18.0);
       setDailyDDPct(data.daily_dd_limit_pct ?? 2.5);
       setWeeklyDDPct(data.weekly_dd_limit_pct ?? 5.0);
+      setPaperTradingEnabled(Boolean(data.paper_trading_enabled));
+      setKillDisconnectSec(data.kill_switch_mt5_disconnect_sec ?? 120);
+      setKillMaxLosses(data.kill_switch_max_consecutive_losses ?? 4);
       setTelegramChatId(data.telegram_admin_chat_id || "");
     } catch (e: any) {
       console.error("Failed to load settings:", e);
@@ -188,7 +200,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     try {
       const data = await api.accounts.getProfile(type);
       setLoginId(data.login_id ? String(data.login_id) : "");
-      setServerName(data.server_name || "XMGlobal-MT5 10");
+      setServerName(data.server_name || "");
       if (data.terminal_path) setTerminalPath(data.terminal_path);
       setHasStoredPassword(Boolean(data.has_password));
       setPassword("");
@@ -200,7 +212,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const handleAutoDetectPath = async () => {
     try {
       const res = await api.accounts.detectPath();
-      if (res.detected_path) {
+      if (res.exists && res.detected_path) {
         setTerminalPath(res.detected_path);
         toast.success("Terminal Detected", res.detected_path);
       } else {
@@ -316,6 +328,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         max_margin_usage_pct: maxMarginUsagePct,
         daily_dd_limit_pct: dailyDDPct,
         weekly_dd_limit_pct: weeklyDDPct,
+        paper_trading_enabled: paperTradingEnabled,
+        kill_switch_mt5_disconnect_sec: killDisconnectSec,
+        kill_switch_max_consecutive_losses: killMaxLosses,
       });
       toast.success("Risk Locks Saved", "Operational risk parameters active in MySQL.");
     } catch (e: any) {
@@ -336,6 +351,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setTelegramToken("");
     } catch (e: any) {
       toast.error("Telegram Save Failed", e.message);
+    }
+  };
+
+  const [isDetectingChatId, setIsDetectingChatId] = useState(false);
+
+  const handleDetectTelegramChatId = async () => {
+    setIsDetectingChatId(true);
+    try {
+      const res = await api.telegram.detectChatId();
+      if (res?.detected_chat_id) {
+        setTelegramChatId(String(res.detected_chat_id));
+        toast.success("Chat ID Detected", res.message || `Detected Chat ID: ${res.detected_chat_id}`);
+      } else {
+        toast.warning("Send /start First", res?.message || "Open your bot in Telegram, send /start, then click Auto-Detect again.");
+      }
+    } catch (e: any) {
+      toast.error("Auto-Detect Failed", e.message || String(e));
+    } finally {
+      setIsDetectingChatId(false);
     }
   };
 
@@ -367,8 +401,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   if (!isOpen) return null;
 
   return (
-    <div className="fixed inset-0 bg-black/80 backdrop-blur-xs z-50 flex items-center justify-center p-4 animate-in fade-in">
-      <div className="bg-[#121824] border border-slate-800 rounded-2xl max-w-2xl w-full shadow-2xl flex flex-col overflow-hidden max-h-[92vh]">
+    <div className="fixed inset-0 bg-black/80 backdrop-blur-xs z-50 flex items-end sm:items-center justify-center sm:p-4 animate-in fade-in">
+      <div className="bg-[#121824] border-t sm:border border-slate-800 rounded-t-2xl sm:rounded-2xl max-w-2xl w-full shadow-2xl flex flex-col overflow-hidden max-h-[94dvh] sm:max-h-[92vh] safe-bottom">
         {/* Header */}
         <div className="px-5 py-3.5 border-b border-slate-800 flex items-center justify-between bg-[#0E131D]">
           <div className="font-bold text-white text-sm flex items-center gap-2">
@@ -383,8 +417,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </button>
         </div>
 
-        {/* Tab Navigator */}
-        <div className="flex border-b border-slate-800 bg-slate-900/60 px-5 text-xs font-semibold">
+        {/* Tab Navigator (horizontally scrollable on mobile) */}
+        <div className="flex overflow-x-auto border-b border-slate-800 bg-slate-900/60 px-3 sm:px-5 text-xs font-semibold whitespace-nowrap">
           {[
             { id: "ACCOUNTS", label: "MT5 Profiles" },
             { id: "AI", label: "Gemini AI" },
@@ -454,7 +488,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     type="text"
                     value={loginId}
                     onChange={(e) => setLoginId(e.target.value)}
-                    placeholder="e.g. 337246863"
+                    placeholder="Enter MT5 Login ID"
                     className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-1.5 text-slate-100 font-mono"
                   />
                 </div>
@@ -464,7 +498,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     type="text"
                     value={serverName}
                     onChange={(e) => setServerName(e.target.value)}
-                    placeholder="e.g. XMGlobal-MT5 9"
+                    placeholder="Enter Broker Server Name"
                     className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-1.5 text-slate-100 font-mono"
                   />
                 </div>
@@ -548,13 +582,36 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </span>
                   )}
                 </div>
-                <input
-                  type="password"
-                  value={geminiApiKey}
-                  onChange={(e) => setGeminiApiKey(e.target.value)}
-                  placeholder={hasStoredGeminiKey ? "•••••••• (Leave blank to keep existing key)" : "AIzaSy..."}
-                  className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-1.5 text-slate-100 font-mono text-xs"
-                />
+                <div className="relative">
+                  <input
+                    type={showGeminiKey ? "text" : "password"}
+                    name="gemini_api_key_input"
+                    autoComplete="new-password"
+                    spellCheck={false}
+                    value={geminiApiKey}
+                    onChange={(e) => setGeminiApiKey(e.target.value)}
+                    placeholder={hasStoredGeminiKey ? "•••••••• (Leave blank to keep existing key)" : "AIzaSy... (AI Studio) or AQ.... (Vertex AI Express)"}
+                    className="w-full bg-slate-900 border border-slate-800 rounded-lg pl-3 pr-9 py-1.5 text-slate-100 font-mono text-xs"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowGeminiKey((v) => !v)}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200"
+                    title={showGeminiKey ? "Hide API Key" : "Show API Key"}
+                  >
+                    {showGeminiKey ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                  </button>
+                </div>
+                {geminiApiKey.trim() && (
+                  <div className="mt-1 text-[10px] font-mono text-slate-400">
+                    Detected:{" "}
+                    {geminiApiKey.trim().startsWith("AQ.")
+                      ? "Vertex AI Express key (AQ.) — routed via vertexai=True"
+                      : geminiApiKey.trim().startsWith("AIza")
+                      ? "Google AI Studio key (AIza...) — routed via v1beta"
+                      : "Unrecognized key prefix — expected AIza... (AI Studio) or AQ.... (Vertex AI Express)"}
+                  </div>
+                )}
               </div>
 
               <div>
@@ -616,7 +673,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     type="number"
                     step="0.1"
                     value={scalpRiskPct}
-                    onChange={(e) => setScalpRiskPct(parseFloat(e.target.value))}
+                    onChange={(e) => setScalpRiskPct(parseFloat(e.target.value) || 0)}
                     className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-1.5 text-slate-100"
                   />
                 </div>
@@ -626,7 +683,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     type="number"
                     step="0.1"
                     value={swingRiskPct}
-                    onChange={(e) => setSwingRiskPct(parseFloat(e.target.value))}
+                    onChange={(e) => setSwingRiskPct(parseFloat(e.target.value) || 0)}
                     className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-1.5 text-slate-100"
                   />
                 </div>
@@ -639,7 +696,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     type="number"
                     step="0.5"
                     value={maxMarginUsagePct}
-                    onChange={(e) => setMaxMarginUsagePct(parseFloat(e.target.value))}
+                    onChange={(e) => setMaxMarginUsagePct(parseFloat(e.target.value) || 0)}
                     className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-1.5 text-slate-100 font-bold text-amber-400"
                   />
                 </div>
@@ -649,7 +706,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     type="number"
                     step="0.1"
                     value={dailyDDPct}
-                    onChange={(e) => setDailyDDPct(parseFloat(e.target.value))}
+                    onChange={(e) => setDailyDDPct(parseFloat(e.target.value) || 0)}
                     className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-1.5 text-slate-100 font-bold text-red-400"
                   />
                 </div>
@@ -659,11 +716,49 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     type="number"
                     step="0.1"
                     value={weeklyDDPct}
-                    onChange={(e) => setWeeklyDDPct(parseFloat(e.target.value))}
+                    onChange={(e) => setWeeklyDDPct(parseFloat(e.target.value) || 0)}
                     className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-1.5 text-slate-100 font-bold text-red-400"
                   />
                 </div>
               </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-slate-800/60">
+                <div>
+                  <label className="text-slate-400 block mb-1">Auto-HALT MT5 Disconnect (sec)</label>
+                  <input
+                    type="number"
+                    min={10}
+                    value={killDisconnectSec}
+                    onChange={(e) => setKillDisconnectSec(parseInt(e.target.value) || 120)}
+                    className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-1.5 text-slate-100 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="text-slate-400 block mb-1">Auto-HALT Max Consecutive Losses</label>
+                  <input
+                    type="number"
+                    min={1}
+                    value={killMaxLosses}
+                    onChange={(e) => setKillMaxLosses(parseInt(e.target.value) || 4)}
+                    className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-1.5 text-slate-100 font-mono"
+                  />
+                </div>
+              </div>
+
+              <label className="flex items-center justify-between p-3 rounded-xl bg-purple-950/20 border border-purple-500/30 cursor-pointer">
+                <div>
+                  <div className="font-bold text-purple-300 text-xs">PAPER Trading Mode (Offline Simulation)</div>
+                  <div className="text-[11px] text-slate-400">
+                    When MT5 is offline, record simulated orders as PAPER (excluded from live PnL, risk caps, and execution alerts).
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={paperTradingEnabled}
+                  onChange={(e) => setPaperTradingEnabled(e.target.checked)}
+                  className="w-5 h-5 rounded accent-purple-500 shrink-0 ml-3"
+                />
+              </label>
 
               <div className="flex justify-end pt-2 border-t border-slate-800/80">
                 <button
@@ -690,14 +785,29 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 />
               </div>
               <div>
-                <label className="text-slate-400 block mb-1">Admin Telegram Chat ID</label>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-slate-400">Admin Telegram Numeric Chat ID</label>
+                  <button
+                    type="button"
+                    disabled={isDetectingChatId}
+                    onClick={handleDetectTelegramChatId}
+                    className="text-[11px] font-bold text-cyan-400 hover:text-cyan-300 hover:underline disabled:opacity-50"
+                  >
+                    {isDetectingChatId ? "Detecting..." : "⚡ Auto-Detect Chat ID"}
+                  </button>
+                </div>
                 <input
                   type="text"
                   value={telegramChatId}
                   onChange={(e) => setTelegramChatId(e.target.value)}
-                  placeholder="e.g. 123456789"
+                  placeholder="Numeric ID e.g. 123456789 (NOT @yourbot)"
                   className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-1.5 text-slate-100 font-mono"
                 />
+                {telegramChatId.trim().startsWith("@") && telegramChatId.trim().toLowerCase().endsWith("bot") && (
+                  <div className="mt-1 text-[11px] text-amber-400">
+                    Bots cannot message themselves. Send /start to your bot in Telegram, then click Auto-Detect Chat ID.
+                  </div>
+                )}
               </div>
 
               <div className="flex justify-between items-center pt-2 border-t border-slate-800/80">
@@ -897,7 +1007,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                 <div className="grid grid-cols-2 gap-3">
                   <button
-                    onClick={() => window.open(api.dbAdmin.exportSqlUrl(), "_blank")}
+                    onClick={async () => {
+                      try {
+                        await api.dbAdmin.downloadSqlDump();
+                        toast.success("SQL Dump Exported", "Downloaded phpMyAdmin-compatible .sql dump.");
+                      } catch (e: any) {
+                        toast.error("SQL Export Failed", e.message || String(e));
+                      }
+                    }}
                     className="flex items-center justify-center gap-2 p-3 bg-slate-950 hover:bg-slate-800 border border-slate-800 rounded-lg text-slate-200 font-bold text-xs transition"
                   >
                     <Download className="w-4 h-4 text-cyan-400" />
@@ -905,7 +1022,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </button>
 
                   <button
-                    onClick={() => window.open(api.dbAdmin.exportSettingsJsonUrl(), "_blank")}
+                    onClick={async () => {
+                      try {
+                        await api.dbAdmin.downloadSettingsJson();
+                        toast.success("Settings Exported", "Downloaded portable JSON settings backup.");
+                      } catch (e: any) {
+                        toast.error("Settings Export Failed", e.message || String(e));
+                      }
+                    }}
                     className="flex items-center justify-center gap-2 p-3 bg-slate-950 hover:bg-slate-800 border border-slate-800 rounded-lg text-slate-200 font-bold text-xs transition"
                   >
                     <Download className="w-4 h-4 text-emerald-400" />

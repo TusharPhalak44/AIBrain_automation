@@ -296,10 +296,10 @@ export const INSTRUMENTS: InstrumentInfo[] = [
 
 export const INSTRUMENT_MAP: Record<string, InstrumentInfo> = INSTRUMENTS.reduce(
   (acc, inst) => {
-    acc[inst.symbol] = inst;
-    acc[inst.symbol.replace("#", "")] = inst;
+    acc[inst.symbol.toUpperCase()] = inst;
+    acc[inst.symbol.replace("#", "").toUpperCase()] = inst;
     inst.aliases.forEach((alias) => {
-      acc[alias] = inst;
+      acc[alias.toUpperCase()] = inst;
     });
     return acc;
   },

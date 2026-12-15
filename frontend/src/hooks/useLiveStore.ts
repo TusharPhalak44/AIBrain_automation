@@ -1,12 +1,12 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { safeArr } from "../utils/format";
-import { api } from "../services/api";
+import { api, getAuthToken } from "../services/api";
 
 export interface OpenPosition {
   ticket: number;
   symbol: string;
   magic: number;
-  type: number; // 0 = BUY, 1 = SELL
+  type: number | string; // 0 / "BUY" = BUY, 1 / "SELL" = SELL
   volume: number;
   price_open: number;
   sl: number;
@@ -14,6 +14,12 @@ export interface OpenPosition {
   price_current: number;
   profit: number;
   comment?: string;
+  current_r?: number;
+  peak_r?: number;
+  peak_usd?: number;
+  sl_floor_label?: string;
+  reversal_watch?: string;
+  status?: string;
 }
 
 export interface PlannedTrade {
@@ -33,8 +39,8 @@ export interface PlannedTrade {
 export interface PendingOrder {
   ticket: number;
   symbol: string;
-  type: number;
-  type_desc: string;
+  type: number | string;
+  type_desc?: string;
   volume: number;
   price_open: number;
   sl: number;
@@ -63,7 +69,7 @@ export interface QuoteData {
   ea_heartbeat_ok?: boolean;
 }
 
-export function useLiveStore() {
+export function useLiveStore(isAuthenticated: boolean = true) {
   const [isWsConnected, setIsWsConnected] = useState(false);
   const [accountType, setAccountType] = useState<string>("DEMO");
   const [executionMode, setExecutionMode] = useState<string>("AUTO");
@@ -110,19 +116,25 @@ export function useLiveStore() {
     if (data.planned_trades) setPlannedTrades(safeArr(data.planned_trades));
     if (data.pair_schedules) setPairSchedules(data.pair_schedules);
     if (data.quotes && typeof data.quotes === "object") setQuotes(data.quotes);
+    if (data.epoch_kpis) {
+      window.dispatchEvent(new CustomEvent("epoch-kpi-update", { detail: data.epoch_kpis }));
+    }
   }, []);
 
   // Immediate REST snapshot fetch
   const fetchLiveSnapshot = useCallback(async () => {
+    if (!isAuthenticated || !getAuthToken()) return;
     try {
       const state = await api.accounts.getLiveState();
       applyLiveState(state);
     } catch {
       // Ignore background fetch error
     }
-  }, [applyLiveState]);
+  }, [applyLiveState, isAuthenticated]);
 
   const connectWs = useCallback(() => {
+    const token = getAuthToken();
+    if (!isAuthenticated || !token) return;
     try {
       const explicitWs = (import.meta.env.VITE_WS_URL || "").trim().replace(/\/+$/, "");
       let url: string;
@@ -138,6 +150,8 @@ export function useLiveStore() {
       wsRef.current = ws;
 
       ws.onopen = () => {
+        // Phase 0.1: Authenticate via first WebSocket message (keeps token out of URLs)
+        ws.send(JSON.stringify({ type: "AUTH", token }));
         setIsWsConnected(true);
       };
 
@@ -146,14 +160,21 @@ export function useLiveStore() {
           const data = JSON.parse(event.data);
           if (data.type === "LIVE_TICK") {
             applyLiveState(data);
+          } else if (data.type === "EPOCH_KPI_UPDATE" && data.epoch_kpis) {
+            window.dispatchEvent(new CustomEvent("epoch-kpi-update", { detail: data.epoch_kpis }));
           }
         } catch (e) {
           console.error("Error parsing WS telemetry:", e);
         }
       };
 
-      ws.onclose = () => {
+      ws.onclose = (ev) => {
         setIsWsConnected(false);
+        if (ev.code === 4401) {
+          window.dispatchEvent(new CustomEvent("aibrain-auth-required"));
+          return;
+        }
+        if (wsRef.current !== ws) return;
         reconnectTimeoutRef.current = window.setTimeout(() => {
           connectWs();
         }, 3000);
@@ -165,9 +186,13 @@ export function useLiveStore() {
     } catch (e) {
       console.error("Failed to establish live WebSocket:", e);
     }
-  }, [applyLiveState]);
+  }, [applyLiveState, isAuthenticated]);
 
   useEffect(() => {
+    if (!isAuthenticated) {
+      setIsWsConnected(false);
+      return;
+    }
     fetchLiveSnapshot();
     connectWs();
 
@@ -179,17 +204,24 @@ export function useLiveStore() {
     return () => {
       clearInterval(pollInterval);
       if (reconnectTimeoutRef.current) clearTimeout(reconnectTimeoutRef.current);
-      if (wsRef.current) wsRef.current.close();
+      if (wsRef.current) {
+        const currentWs = wsRef.current;
+        wsRef.current = null;
+        currentWs.onclose = null;
+        currentWs.onerror = null;
+        currentWs.close();
+      }
     };
-  }, [connectWs, fetchLiveSnapshot]);
+  }, [connectWs, fetchLiveSnapshot, isAuthenticated]);
 
   // Actions routed through centralized api client
   const panicFlatten = async () => {
     return api.trades.panicFlatten();
   };
 
-  const switchAccount = async (newType: string) => {
-    const data = await api.accounts.switch(newType);
+  const switchAccount = async (newType: string, confirmToken?: string) => {
+    // Phase 0.2: Never auto-inject static LIVE token; caller must provide user-typed server challenge
+    const data = await api.accounts.switch(newType, "KEEP_EA_PROTECTED", confirmToken);
     setAccountType(newType);
     return data;
   };

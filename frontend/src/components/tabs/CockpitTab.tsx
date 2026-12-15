@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState, useMemo } from "react";
+import React, { useEffect, useRef, useState, useMemo, useCallback } from "react";
 import {
   createChart,
   IChartApi,
@@ -39,6 +39,7 @@ import {
 import { OpenPosition, PlannedTrade, PairSchedule, QuoteData, PendingOrder } from "../../hooks/useLiveStore";
 import { api } from "../../services/api";
 import { useToast } from "../Toast";
+import { PnlEpochBar } from "../common/PnlEpochBar";
 
 interface CockpitTabProps {
   selectedSymbol: string;
@@ -58,7 +59,7 @@ interface CockpitTabProps {
   onRejectCopilot?: (tradeId: number) => Promise<any>;
 }
 
-const TIMEFRAMES = ["M1", "M5", "M15", "M30", "H1", "H4", "D1"];
+const TIMEFRAMES = ["M1", "M5", "M15", "M30", "H1", "H2", "H4", "D1"];
 
 export const CockpitTab: React.FC<CockpitTabProps> = ({
   selectedSymbol,
@@ -74,6 +75,8 @@ export const CockpitTab: React.FC<CockpitTabProps> = ({
   balance = 100.0,
   onSelectSymbol,
   onSelectTimeframe,
+  onApproveCopilot,
+  onRejectCopilot,
 }) => {
   const chartContainerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -84,7 +87,30 @@ export const CockpitTab: React.FC<CockpitTabProps> = ({
   const [chartStatus, setChartStatus] = useState<string>("OK");
   const [candleCount, setCandleCount] = useState<number>(0);
   const [overlays, setOverlays] = useState<any>({});
-  const [bottomTab, setBottomTab] = useState<"POSITIONS" | "LIMITS" | "EXECUTE">("POSITIONS");
+  const [bottomTab, setBottomTab] = useState<"POSITIONS" | "LIMITS" | "COPILOT" | "M15_TARGETS" | "EXECUTE">("POSITIONS");
+  const [copilotBusyId, setCopilotBusyId] = useState<number | null>(null);
+  const [m15TargetsData, setM15TargetsData] = useState<any>(null);
+  const [m15Dir, setM15Dir] = useState<"BUY" | "SELL">("BUY");
+  const [m15Mode, setM15Mode] = useState<"SCALP" | "SWING">("SCALP");
+  const [loadingM15Targets, setLoadingM15Targets] = useState(false);
+
+  const loadM15Targets = useCallback(async () => {
+    setLoadingM15Targets(true);
+    try {
+      const res = await api.ai.getM15Targets(selectedSymbol, m15Dir, m15Mode);
+      setM15TargetsData(res);
+    } catch {
+      setM15TargetsData(null);
+    } finally {
+      setLoadingM15Targets(false);
+    }
+  }, [selectedSymbol, m15Dir, m15Mode]);
+
+  useEffect(() => {
+    if (bottomTab === "M15_TARGETS") {
+      loadM15Targets();
+    }
+  }, [bottomTab, loadM15Targets]);
   const [marketWatchClass, setMarketWatchClass] = useState<"ALL" | AssetClass>("ALL");
   const [closingTicket, setClosingTicket] = useState<number | null>(null);
   const toast = useToast();
@@ -115,6 +141,16 @@ export const CockpitTab: React.FC<CockpitTabProps> = ({
     }
   }, [selectedSymbol]);
 
+  // Hydrate SL/TP once live quote arrives if fields are still empty
+  useEffect(() => {
+    if (activeQuote.bid > 0 && !slPrice) {
+      const step = 1 / Math.pow(10, activeInst.digits);
+      const slDist = (activeInst.defaultSpread * 3 * step) || 1.0;
+      setSlPrice(formatSymbolPrice(selectedSymbol, activeQuote.bid - slDist));
+      setTpPrice(formatSymbolPrice(selectedSymbol, activeQuote.ask + slDist * 2));
+    }
+  }, [activeQuote.bid, activeQuote.ask, activeInst.digits, activeInst.defaultSpread, selectedSymbol, slPrice]);
+
   // Initialize and update Lightweight Chart
   useEffect(() => {
     if (!chartContainerRef.current) return;
@@ -139,6 +175,17 @@ export const CockpitTab: React.FC<CockpitTabProps> = ({
         borderColor: "#1E293B",
         timeVisible: true,
         secondsVisible: false,
+      },
+      handleScroll: {
+        mouseWheel: true,
+        pressedMouseMove: true,
+        horzTouchDrag: true,
+        vertTouchDrag: true,
+      },
+      handleScale: {
+        axisPressedMouseMove: true,
+        mouseWheel: true,
+        pinch: true,
       },
       autoSize: true,
     });
@@ -170,18 +217,7 @@ export const CockpitTab: React.FC<CockpitTabProps> = ({
     });
     volumeSeriesRef.current = volumeSeries;
 
-    const handleResize = () => {
-      if (chartContainerRef.current) {
-        chart.applyOptions({
-          width: chartContainerRef.current.clientWidth,
-          height: chartContainerRef.current.clientHeight,
-        });
-      }
-    };
-    window.addEventListener("resize", handleResize);
-
     return () => {
-      window.removeEventListener("resize", handleResize);
       chart.remove();
     };
   }, []);
@@ -263,10 +299,30 @@ export const CockpitTab: React.FC<CockpitTabProps> = ({
   const handleClosePosition = async (ticket: number) => {
     setClosingTicket(ticket);
     try {
-      const res = await api.trades.closePosition(ticket);
+      const res = await api.ai.positionCloseNow(ticket);
       toast.success("Position Closed", res.message || `Position #${ticket} successfully closed.`);
     } catch (e: any) {
       toast.error("Close Failed", e.message || String(e));
+    } finally {
+      setClosingTicket(null);
+    }
+  };
+
+  // 1-Click Live Position Override Handler
+  const handlePositionOverride = async (
+    ticket: number,
+    action: "BE" | "LOCK_05R" | "PARTIAL_50" | "ATTACH_ATR"
+  ) => {
+    setClosingTicket(ticket);
+    try {
+      let res: any;
+      if (action === "BE") res = await api.ai.positionBreakeven(ticket);
+      else if (action === "LOCK_05R") res = await api.ai.positionLockProfit(ticket);
+      else if (action === "PARTIAL_50") res = await api.ai.positionPartialClose(ticket);
+      else res = await api.ai.positionAttachSl(ticket);
+      toast.success("Position Updated", res?.label || res?.message || `Action ${action} applied to #${ticket}.`);
+    } catch (e: any) {
+      toast.error("Action Failed", e.message || String(e));
     } finally {
       setClosingTicket(null);
     }
@@ -283,6 +339,10 @@ export const CockpitTab: React.FC<CockpitTabProps> = ({
     }
 
     const currentPrice = orderType === "BUY" ? activeQuote.ask : activeQuote.bid;
+    if (!currentPrice || currentPrice <= 0) {
+      toast.error("Live Quote Unavailable", "Wait for live MT5 bid/ask feed before executing a market order.");
+      return;
+    }
     if (orderType === "BUY" && sl >= currentPrice) {
       toast.error("Invalid SL Geometry", `For BUY, Stop Loss (${sl}) must be strictly below current Ask (${currentPrice}).`);
       return;
@@ -321,7 +381,11 @@ export const CockpitTab: React.FC<CockpitTabProps> = ({
 
   // Dynamic Margin & Risk calculations
   const priceReference = activeQuote.ask || activeQuote.bid || 1.0;
-  const estMarginUsd = (orderLots * activeInst.contractSize * priceReference) / 100.0; // 1:100 leverage assumed
+  const notionalUsd =
+    activeInst.assetClass === "FOREX" && activeInst.baseCurrency === "USD"
+      ? orderLots * activeInst.contractSize
+      : orderLots * activeInst.contractSize * priceReference;
+  const estMarginUsd = notionalUsd / 100.0; // 1:100 leverage assumed
   const marginPctOfEquity = equity > 0 ? (estMarginUsd / equity) * 100 : 0;
   const slDist = slPrice ? Math.abs(priceReference - parseFloat(slPrice)) : 0;
   const estRiskUsd = slDist > 0 ? (slDist / (activeInst.tickSize || 0.01)) * activeInst.tickValue * orderLots : 0;
@@ -556,6 +620,29 @@ export const CockpitTab: React.FC<CockpitTabProps> = ({
               </button>
 
               <button
+                onClick={() => setBottomTab("COPILOT")}
+                className={`flex items-center gap-1.5 px-3 py-1 rounded font-mono text-[11px] transition ${
+                  bottomTab === "COPILOT"
+                    ? "bg-purple-500/20 text-purple-300 border border-purple-500/40"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                <span>Copilot Staged ({plannedTrades.length})</span>
+              </button>
+
+              <button
+                onClick={() => setBottomTab("M15_TARGETS")}
+                className={`flex items-center gap-1.5 px-3 py-1 rounded font-mono text-[11px] transition ${
+                  bottomTab === "M15_TARGETS"
+                    ? "bg-indigo-500/20 text-indigo-300 border border-indigo-500/40"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                <span>M15 Targets &amp; HTF</span>
+              </button>
+
+              <button
                 onClick={() => setBottomTab("EXECUTE")}
                 className={`flex items-center gap-1.5 px-3 py-1 rounded font-mono text-[11px] transition ${
                   bottomTab === "EXECUTE"
@@ -568,15 +655,93 @@ export const CockpitTab: React.FC<CockpitTabProps> = ({
               </button>
             </div>
 
-            <span className="hidden sm:flex items-center gap-1.5 text-[10px] font-mono font-bold text-emerald-400 bg-emerald-950/60 px-2 py-0.5 rounded border border-emerald-800/60">
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
-              <span>PURE AUTO & LIMIT CAPABLE</span>
-            </span>
+            <div className="flex items-center gap-2">
+              <PnlEpochBar
+                openPositionsCount={openPositions.length}
+                openSymbols={openPositions.map((p) => p.symbol)}
+                liveEquity={equity}
+              />
+              <span className="hidden xl:flex items-center gap-1.5 text-[10px] font-mono font-bold text-emerald-400 bg-emerald-950/60 px-2 py-0.5 rounded border border-emerald-800/60">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
+                <span>PURE AUTO & LIMIT CAPABLE</span>
+              </span>
+            </div>
           </div>
 
           {/* Body Content */}
           <div className="flex-1 overflow-y-auto p-2.5">
-            {bottomTab === "EXECUTE" ? (
+            {bottomTab === "M15_TARGETS" ? (
+              <div className="space-y-2.5 text-xs font-mono">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="text-slate-400">HTF Consensus (H4/H2/H1):</span>
+                    <span className="px-2 py-0.5 rounded bg-indigo-950/70 border border-indigo-500/40 text-indigo-200 font-bold">
+                      {m15TargetsData?.htf_bias_consensus?.consensus || "NEUTRAL"}
+                    </span>
+                    {m15TargetsData?.htf_bias_consensus?.per_tf && (
+                      <span className="text-[11px] text-slate-400">
+                        H4:{m15TargetsData.htf_bias_consensus.per_tf.H4} · H2:{m15TargetsData.htf_bias_consensus.per_tf.H2} · H1:{m15TargetsData.htf_bias_consensus.per_tf.H1}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    {(["BUY", "SELL"] as const).map((d) => (
+                      <button
+                        key={d}
+                        onClick={() => setM15Dir(d)}
+                        className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                          m15Dir === d ? "bg-cyan-600 text-slate-950" : "bg-slate-800 text-slate-300"
+                        }`}
+                      >
+                        {d}
+                      </button>
+                    ))}
+                    {(["SCALP", "SWING"] as const).map((m) => (
+                      <button
+                        key={m}
+                        onClick={() => setM15Mode(m)}
+                        className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                          m15Mode === m ? "bg-indigo-600 text-white" : "bg-slate-800 text-slate-300"
+                        }`}
+                      >
+                        {m}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                {loadingM15Targets ? (
+                  <div className="text-slate-400 py-4">Computing M15 swing candidates...</div>
+                ) : m15TargetsData?.targets && m15TargetsData.targets.valid_target !== false ? (
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+                    <div className="p-2 rounded bg-[#080c14] border border-slate-800">
+                      <div className="text-[10px] text-slate-400">CANDIDATE SL</div>
+                      <div className="text-rose-400 font-bold">{m15TargetsData.targets.candidate_sl ?? "-"}</div>
+                      <div className="text-[10px] text-slate-400 truncate" title={m15TargetsData.targets.sl_source}>
+                        Source: {m15TargetsData.targets.sl_source || "M15"}
+                      </div>
+                    </div>
+                    <div className="p-2 rounded bg-[#080c14] border border-slate-800">
+                      <div className="text-[10px] text-slate-400">CANDIDATE TP1 ({m15TargetsData.targets.tp1_rr ?? 0}R)</div>
+                      <div className="text-emerald-400 font-bold">{m15TargetsData.targets.candidate_tp1 ?? "-"}</div>
+                      <div className="text-[10px] text-slate-400 truncate" title={m15TargetsData.targets.tp1_source}>
+                        Source: {m15TargetsData.targets.tp1_source || "M15 Swing"}
+                      </div>
+                    </div>
+                    <div className="p-2 rounded bg-[#080c14] border border-slate-800">
+                      <div className="text-[10px] text-slate-400">CANDIDATE TP2 ({m15TargetsData.targets.tp2_rr ?? 0}R)</div>
+                      <div className="text-cyan-400 font-bold">{m15TargetsData.targets.candidate_tp2 ?? "-"}</div>
+                      <div className="text-[10px] text-slate-400 truncate" title={m15TargetsData.targets.tp2_source}>
+                        Source: {m15TargetsData.targets.tp2_source || "M15 Swing"}
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="text-slate-400 py-4">
+                    {m15TargetsData?.targets?.rejection_reason || "Connect MT5 to inspect live M15 structural targets."}
+                  </div>
+                )}
+              </div>
+            ) : bottomTab === "EXECUTE" ? (
               /* DUAL ACTION EXECUTION PANEL */
               <div className="grid grid-cols-1 md:grid-cols-12 gap-3 h-full">
                 {/* Left: Input Parameters (5 cols) */}
@@ -759,25 +924,39 @@ export const CockpitTab: React.FC<CockpitTabProps> = ({
                       <th className="pb-1.5">Ticket</th>
                       <th className="pb-1.5">Symbol</th>
                       <th className="pb-1.5">Type</th>
-                      <th className="pb-1.5">Volume</th>
-                      <th className="pb-1.5">Open Price</th>
-                      <th className="pb-1.5">Current</th>
-                      <th className="pb-1.5">Stop Loss</th>
-                      <th className="pb-1.5">Take Profit</th>
+                      <th className="pb-1.5">Vol</th>
+                      <th className="pb-1.5">Open / Cur</th>
+                      <th className="pb-1.5">SL / TP</th>
+                      <th className="pb-1.5">R / Peak HWM</th>
+                      <th className="pb-1.5">Active SL Floor</th>
+                      <th className="pb-1.5">Reversal Watch</th>
                       <th className="pb-1.5 text-right">PnL (USD)</th>
-                      <th className="pb-1.5 text-right">Action</th>
+                      <th className="pb-1.5 text-right">1-Click Controls</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/40">
                     {openPositions.map((pos) => {
-                      const isBuy = pos.type === 0;
+                      const isBuy = pos.type === 0 || String(pos.type).toUpperCase() === "BUY";
                       const inst = getInstrument(pos.symbol);
                       const color = getAssetClassColor(inst.assetClass);
+                      const noSl = !pos.sl || pos.sl <= 0;
+                      const curR = pos.current_r ?? 0;
+                      const peakR = pos.peak_r ?? Math.max(0, curR);
+                      const slFloor = pos.sl_floor_label || (noSl ? "NO SL" : "Initial SL");
+                      const revWatch = pos.reversal_watch || (noSl ? "Unprotected" : "Trend Intact");
+                      const revBadge =
+                        revWatch === "Reversal Warning"
+                          ? "🟠 Reversal Warning"
+                          : revWatch === "Approaching TP1"
+                          ? "🟡 Approaching TP1"
+                          : "🟢 Trend Intact";
+                      const busy = closingTicket === pos.ticket;
+
                       return (
                         <tr key={pos.ticket} className="hover:bg-slate-900/50 transition">
                           <td className="py-1.5 text-slate-400">#{pos.ticket}</td>
                           <td className="py-1.5">
-                            <span className="font-bold text-white mr-1.5">{pos.symbol}</span>
+                            <span className="font-bold text-white mr-1">{pos.symbol}</span>
                             <span className={`text-[8px] px-1 py-0.2 rounded font-mono ${color.badge}`}>
                               {inst.assetClass.slice(0, 3)}
                             </span>
@@ -794,10 +973,57 @@ export const CockpitTab: React.FC<CockpitTabProps> = ({
                             </span>
                           </td>
                           <td className="py-1.5 tabular-nums">{fmtLots(pos.volume)}</td>
-                          <td className="py-1.5 tabular-nums">{formatSymbolPrice(pos.symbol, pos.price_open)}</td>
-                          <td className="py-1.5 tabular-nums text-slate-100">{formatSymbolPrice(pos.symbol, pos.price_current)}</td>
-                          <td className="py-1.5 tabular-nums text-rose-400">{formatSymbolPrice(pos.symbol, pos.sl)}</td>
-                          <td className="py-1.5 tabular-nums text-emerald-400">{formatSymbolPrice(pos.symbol, pos.tp)}</td>
+                          <td className="py-1.5 tabular-nums text-[11px]">
+                            <div className="text-slate-300">{formatSymbolPrice(pos.symbol, pos.price_open)}</div>
+                            <div className="text-cyan-300">{formatSymbolPrice(pos.symbol, pos.price_current)}</div>
+                          </td>
+                          <td className="py-1.5 tabular-nums text-[11px]">
+                            <div className="text-rose-400">{noSl ? "0.00" : formatSymbolPrice(pos.symbol, pos.sl)}</div>
+                            <div className="text-emerald-400">{formatSymbolPrice(pos.symbol, pos.tp)}</div>
+                          </td>
+                          <td className="py-1.5 tabular-nums text-[11px]">
+                            <span className={curR >= 0 ? "text-emerald-400 font-bold" : "text-rose-400 font-bold"}>
+                              {curR >= 0 ? `+${curR.toFixed(2)}R` : `${curR.toFixed(2)}R`}
+                            </span>
+                            <span className="text-slate-500 text-[10px] block">
+                              Peak +{peakR.toFixed(2)}R
+                            </span>
+                          </td>
+                          <td className="py-1.5">
+                            {noSl ? (
+                              <div className="flex flex-col gap-1">
+                                <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-rose-950/80 text-rose-300 border border-rose-500/50 animate-pulse w-fit">
+                                  ⚠️ UNPROTECTED · NO SL
+                                </span>
+                                <button
+                                  disabled={busy}
+                                  onClick={() => handlePositionOverride(pos.ticket, "ATTACH_ATR")}
+                                  className="px-1.5 py-0.5 bg-amber-600/80 hover:bg-amber-500 text-white rounded text-[9px] font-bold w-fit disabled:opacity-50"
+                                >
+                                  Attach 1.5x ATR SL
+                                </button>
+                              </div>
+                            ) : (
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[9px] font-bold border ${
+                                  slFloor.includes("70% BANKED") || slFloor.includes("TRAILING")
+                                    ? "bg-purple-950/70 text-purple-300 border-purple-700/60"
+                                    : slFloor.includes("+0.")
+                                    ? "bg-emerald-950/60 text-emerald-300 border-emerald-700/50"
+                                    : slFloor.includes("BE")
+                                    ? "bg-cyan-950/60 text-cyan-300 border-cyan-700/50"
+                                    : "bg-slate-900 text-slate-300 border-slate-700/60"
+                                }`}
+                              >
+                                {slFloor}
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-1.5 text-[10px]">
+                            <span className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-200 whitespace-nowrap">
+                              {revBadge}
+                            </span>
+                          </td>
                           <td
                             className={`py-1.5 text-right font-bold tabular-nums ${
                               pos.profit >= 0 ? "text-emerald-400" : "text-rose-400"
@@ -806,13 +1032,139 @@ export const CockpitTab: React.FC<CockpitTabProps> = ({
                             {fmtUsd(pos.profit, true)}
                           </td>
                           <td className="py-1.5 text-right">
-                            <button
-                              disabled={closingTicket === pos.ticket}
-                              onClick={() => handleClosePosition(pos.ticket)}
-                              className="px-2 py-0.5 bg-rose-600/80 hover:bg-rose-600 text-white rounded text-[10px] font-bold font-mono transition disabled:opacity-50"
+                            <div className="inline-flex items-center gap-1 flex-wrap justify-end">
+                              <button
+                                disabled={busy}
+                                onClick={() => handlePositionOverride(pos.ticket, "BE")}
+                                title="Move SL to Breakeven"
+                                className="px-1.5 py-0.5 bg-slate-800 hover:bg-cyan-700 text-cyan-300 hover:text-white rounded text-[9px] font-bold transition disabled:opacity-50"
+                              >
+                                BE
+                              </button>
+                              <button
+                                disabled={busy}
+                                onClick={() => handlePositionOverride(pos.ticket, "LOCK_05R")}
+                                title="Lock +0.5R Profit"
+                                className="px-1.5 py-0.5 bg-slate-800 hover:bg-emerald-700 text-emerald-300 hover:text-white rounded text-[9px] font-bold transition disabled:opacity-50"
+                              >
+                                +0.5R
+                              </button>
+                              <button
+                                disabled={busy || pos.volume < 0.02}
+                                onClick={() => handlePositionOverride(pos.ticket, "PARTIAL_50")}
+                                title={
+                                  pos.volume < 0.02
+                                    ? `Volume ${pos.volume} too small to split 50% (min 0.02 lots)`
+                                    : "Close 50% Volume"
+                                }
+                                className="px-1.5 py-0.5 bg-slate-800 hover:bg-amber-700 text-amber-300 hover:text-white rounded text-[9px] font-bold transition disabled:opacity-40 disabled:cursor-not-allowed"
+                              >
+                                50%
+                              </button>
+                              <button
+                                disabled={busy}
+                                onClick={() => handleClosePosition(pos.ticket)}
+                                className="px-1.5 py-0.5 bg-rose-600/80 hover:bg-rose-600 text-white rounded text-[9px] font-bold transition disabled:opacity-50"
+                              >
+                                {busy ? "..." : "Close"}
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              )
+            ) : bottomTab === "COPILOT" ? (
+              /* STAGED COPILOT APPROVAL QUEUE */
+              plannedTrades.length === 0 ? (
+                <div className="h-full flex items-center justify-center text-slate-500 text-xs font-mono">
+                  No staged Copilot trade setups waiting for approval. Switch mode to COPILOT to review AI setups before dispatch.
+                </div>
+              ) : (
+                <table className="w-full text-left text-xs text-slate-300 font-mono">
+                  <thead>
+                    <tr className="border-b border-slate-800 text-[10px] text-slate-500 uppercase sticky top-0 bg-[#0f1623]">
+                      <th className="pb-1.5">ID</th>
+                      <th className="pb-1.5">Symbol</th>
+                      <th className="pb-1.5">Mode / Dir</th>
+                      <th className="pb-1.5">Lots</th>
+                      <th className="pb-1.5">Entry</th>
+                      <th className="pb-1.5">SL / TP1 / TP2</th>
+                      <th className="pb-1.5">Staged At</th>
+                      <th className="pb-1.5 text-right">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/40">
+                    {plannedTrades.map((pt) => {
+                      const isBuy = pt.direction === "BUY";
+                      const busy = copilotBusyId === pt.id;
+                      return (
+                        <tr key={pt.id} className="hover:bg-slate-900/50 transition">
+                          <td className="py-1.5 text-slate-400">#{pt.id}</td>
+                          <td className="py-1.5 font-bold text-white">{pt.symbol}</td>
+                          <td className="py-1.5">
+                            <span className="text-[10px] text-slate-400 mr-1.5">{pt.mode}</span>
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                isBuy
+                                  ? "bg-emerald-950 text-emerald-400 border border-emerald-800/60"
+                                  : "bg-rose-950 text-rose-400 border border-rose-800/60"
+                              }`}
                             >
-                              {closingTicket === pos.ticket ? "Closing..." : "Close"}
-                            </button>
+                              {pt.direction}
+                            </span>
+                          </td>
+                          <td className="py-1.5 tabular-nums">{fmtLots(pt.lots)}</td>
+                          <td className="py-1.5 tabular-nums text-white">{formatSymbolPrice(pt.symbol, pt.entry_price)}</td>
+                          <td className="py-1.5 tabular-nums text-[11px]">
+                            <span className="text-rose-400">{formatSymbolPrice(pt.symbol, pt.sl)}</span>
+                            <span className="text-slate-600 mx-1">/</span>
+                            <span className="text-cyan-300">{formatSymbolPrice(pt.symbol, pt.tp1)}</span>
+                            <span className="text-slate-600 mx-1">/</span>
+                            <span className="text-emerald-400">{formatSymbolPrice(pt.symbol, pt.tp2)}</span>
+                          </td>
+                          <td className="py-1.5 text-[10px] text-slate-400">{pt.opened_at_ist || "-"}</td>
+                          <td className="py-1.5 text-right">
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                disabled={busy || !onApproveCopilot}
+                                onClick={async () => {
+                                  if (!onApproveCopilot) return;
+                                  setCopilotBusyId(pt.id);
+                                  try {
+                                    const res = await onApproveCopilot(pt.id);
+                                    toast.success("Copilot Approved", res?.message || `Executed staged #${pt.id}`);
+                                  } catch (e: any) {
+                                    toast.error("Approval Failed", e?.message || String(e));
+                                  } finally {
+                                    setCopilotBusyId(null);
+                                  }
+                                }}
+                                className="px-2 py-0.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded text-[10px] font-bold disabled:opacity-50"
+                              >
+                                Approve
+                              </button>
+                              <button
+                                disabled={busy || !onRejectCopilot}
+                                onClick={async () => {
+                                  if (!onRejectCopilot) return;
+                                  setCopilotBusyId(pt.id);
+                                  try {
+                                    const res = await onRejectCopilot(pt.id);
+                                    toast.info("Copilot Rejected", res?.message || `Dismissed staged #${pt.id}`);
+                                  } catch (e: any) {
+                                    toast.error("Reject Failed", e?.message || String(e));
+                                  } finally {
+                                    setCopilotBusyId(null);
+                                  }
+                                }}
+                                className="px-2 py-0.5 bg-rose-700/80 hover:bg-rose-600 text-white rounded text-[10px] font-bold disabled:opacity-50"
+                              >
+                                Reject
+                              </button>
+                            </div>
                           </td>
                         </tr>
                       );
@@ -847,7 +1199,7 @@ export const CockpitTab: React.FC<CockpitTabProps> = ({
                         <td className="py-1.5 font-bold text-white">{ord.symbol}</td>
                         <td className="py-1.5">
                           <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-950/80 text-amber-300 border border-amber-800/60">
-                            {ord.type_desc || "LIMIT"}
+                            {ord.type_desc || String(ord.type || "LIMIT")}
                           </span>
                         </td>
                         <td className="py-1.5 tabular-nums">{fmtLots(ord.volume)}</td>

@@ -8,7 +8,8 @@ import {
   LayoutDashboard,
   BrainCircuit,
   BookOpenCheck,
-  BarChart3,
+  FlaskConical,
+  ShieldCheck,
   Sliders,
 } from "lucide-react";
 import {
@@ -43,10 +44,11 @@ export const QuickSymbolSwitcher: React.FC<QuickSymbolSwitcherProps> = ({
 
   const workspaces: { id: NavWorkspace; label: string; icon: any; category: "WORKSPACE" }[] = [
     { id: "COCKPIT", label: "Terminal Cockpit (Live Chart & Orders)", icon: LayoutDashboard, category: "WORKSPACE" },
-    { id: "AI_SUPERVISOR", label: "AI Brain & Rules (Radar & Rules Vault)", icon: BrainCircuit, category: "WORKSPACE" },
-    { id: "TRADE_BOOK", label: "Trade Book & Forensics (Ledger & Reports)", icon: BookOpenCheck, category: "WORKSPACE" },
-    { id: "PERFORMANCE", label: "Performance Analytics (Heatmap & KPIs)", icon: BarChart3, category: "WORKSPACE" },
-    { id: "RISK_SETTINGS", label: "Risk & Pair Settings (14-Pair Matrix)", icon: Sliders, category: "WORKSPACE" },
+    { id: "AI_SUPERVISOR", label: "Live Radar & Execution (Scanner & Prompts)", icon: BrainCircuit, category: "WORKSPACE" },
+    { id: "TRADE_BOOK", label: "Trade Book & Forensics (Ledger & Autopsies)", icon: BookOpenCheck, category: "WORKSPACE" },
+    { id: "STRATEGY_LAB", label: "Strategy Lab (Sandbox, Auto-Research & Promotion)", icon: FlaskConical, category: "WORKSPACE" },
+    { id: "RULES_LEARNING", label: "Rules & Learning (Live Gate Rules, Edge & Guidance)", icon: ShieldCheck, category: "WORKSPACE" },
+    { id: "RISK_SETTINGS", label: "Risk & Pair Settings (14-Pair Matrix & Cache Hygiene)", icon: Sliders, category: "WORKSPACE" },
   ];
 
   useEffect(() => {
