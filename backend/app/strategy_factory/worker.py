@@ -188,9 +188,9 @@ def evaluate_combination_window(
     # Apply real Phase 2 symbol cost overrides (commission & swap) if provided
     commission_per_lot = float(c_snap.get("commission_per_lot_usd", getattr(spec, "commission_per_lot", 0.0)))
     if "swap_long" in c_snap:
-        spec.swap_long_points = float(c_snap["swap_long"])
+        spec.swap_long = float(c_snap["swap_long"])
     if "swap_short" in c_snap:
-        spec.swap_short_points = float(c_snap["swap_short"])
+        spec.swap_short = float(c_snap["swap_short"])
     if "three_day_swap_day" in c_snap:
         spec.three_day_swap_day = int(c_snap["three_day_swap_day"])
 

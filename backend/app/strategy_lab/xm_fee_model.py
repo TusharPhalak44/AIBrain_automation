@@ -58,6 +58,14 @@ class SymbolSpec:
     default_spread_pts: int
 
 
+def swap_points_to_usd_per_lot(swap_points: float, spec: "SymbolSpec") -> float:
+    """Money value per lot per night of an MT5 swap quoted in points."""
+    if not spec.tick_size:
+        return 0.0
+    point = 10.0 ** -int(spec.digits)
+    return float(swap_points) * point * float(spec.tick_value) / float(spec.tick_size)
+
+
 class XMFeeEngine:
     """Calculates realistic XM trading costs, swap, spread, and net PnL."""
 
@@ -146,7 +154,10 @@ class XMFeeEngine:
         # Find first midnight crossing after entry
         current_midnight = broker_entry.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
 
-        swap_rate_per_lot = symbol_spec.swap_long if direction.upper() == "BUY" else symbol_spec.swap_short
+        # XM/MT5 swap rates are quoted in POINTS (SYMBOL_SWAP_MODE_POINTS). Convert to account
+        # currency per lot: points * point_size * (tick_value / tick_size).
+        swap_points = symbol_spec.swap_long if direction.upper() == "BUY" else symbol_spec.swap_short
+        swap_rate_per_lot = swap_points_to_usd_per_lot(swap_points, symbol_spec)
         total_swap = 0.0
 
         while current_midnight <= broker_exit:
