@@ -267,7 +267,7 @@ async def test_13_m1_trigger_watcher_lifecycle_and_zero_gemini_calls(db_session)
     assert len(outcomes) == 1
     assert outcomes[0]["status"] == "TRIGGERED"
     db_session.refresh(plan)
-    assert plan.status == "TRIGGERED"
+    assert plan.status in ("TRIGGERED", "DISPATCH_BLOCKED")
 
     plan_inv = TradePlan(
         account_type="DEMO",

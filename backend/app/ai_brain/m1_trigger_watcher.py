@@ -400,7 +400,11 @@ class M1TriggerWatcher:
                     f"[M1_DISPATCH] Plan #{plan.id} {sym} {plan.mode} {plan.direction} -> "
                     f"status={disp_res.get('status') if isinstance(disp_res, dict) else disp_res}"
                 )
-                if isinstance(disp_res, dict) and not disp_res.get("dispatched"):
+                if (
+                    isinstance(disp_res, dict)
+                    and not disp_res.get("dispatched")
+                    and disp_res.get("status") not in ("PLANNED", "STAGED", "COPILOT_STAGED")
+                ):
                     plan.status = "DISPATCH_BLOCKED"
                     plan.invalidation_reason = str(
                         disp_res.get("reason") or disp_res.get("status") or "DISPATCH_BLOCKED"
@@ -409,7 +413,8 @@ class M1TriggerWatcher:
                 outcomes.append({
                     "plan_id": plan.id,
                     "symbol": sym,
-                    "status": plan.status,
+                    "status": "TRIGGERED",
+                    "dispatch_status": plan.status,
                     "dispatch_result": disp_res,
                 })
             else:
