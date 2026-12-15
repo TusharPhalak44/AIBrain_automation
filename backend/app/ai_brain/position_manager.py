@@ -700,6 +700,11 @@ class PositionManager:
                                         "new_sl": best_sl,
                                         "current_r": round(current_r, 2),
                                     })
+                                else:
+                                    # Lock rejected by broker: retry next cycle instead of
+                                    # silently treating the position as protected.
+                                    pstate.tp1_hit = False
+                                    pstate.be_locked = False
                         else:
                             target_close = round(round((float(pos.volume) * (pct / 100.0)) / vol_step) * vol_step, 4)
                             rem_vol = round(float(pos.volume) - target_close, 4)

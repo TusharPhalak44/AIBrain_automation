@@ -525,7 +525,8 @@ class OrderExecutor:
             # [FIX] 10010 = TRADE_RETCODE_DONE_PARTIAL: a position WAS opened (partially). Treating it as a
             # failure left a live position with no TradeLedger row (no BE/partials/reconcile). Record it.
             if res and res.retcode in (10008, 10009, 10010):
-                fill_p = float(entry if final_is_limit else res.price)
+                # Some brokers return price=0 on market DONE; fall back to the requested price, never 0.
+                fill_p = float(entry if final_is_limit else (getattr(res, "price", 0.0) or raw_req.get("price") or entry))
                 final_lots = float(getattr(res, "volume", 0.0) or filled_vol or lots)
                 broker_ticket = int(res.order)
                 if post_send_hook is not None:
@@ -739,7 +740,7 @@ class OrderExecutor:
                     status="EXECUTED",
                     ticket=int(res.order),
                     symbol=symbol,
-                    fill_price=float(res.price),
+                    fill_price=float(getattr(res, "price", 0.0) or raw_req.get("price") or 0.0),
                     lots=float(getattr(res, "volume", 0.0) or filled_vol or lots),
                     final_sl=float(final_sl),
                     final_tp=float(final_tp),

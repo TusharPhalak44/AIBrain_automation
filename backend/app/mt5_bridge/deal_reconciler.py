@@ -483,7 +483,12 @@ class DealReconciler:
                 import MetaTrader5 as mt5
                 if not mt5.terminal_info():
                     return None
-                live_pos = list(mt5.positions_get() or [])
+                _pos = mt5.positions_get()
+                if _pos is None:
+                    # None = MT5 call failed (IPC/reconnect), NOT "no positions". Treating it as empty
+                    # would mark every OPEN ledger row CLOSED while positions still exist on the broker.
+                    return None
+                live_pos = list(_pos)
                 live_ord = list(mt5.orders_get() or []) if hasattr(mt5, "orders_get") else []
                 from_dt = datetime.now(timezone.utc) - timedelta(days=3)
                 to_dt = datetime.now(timezone.utc) + timedelta(days=1)
@@ -556,10 +561,14 @@ class DealReconciler:
                 def _fetch_pos_deals(pid=pos_id):
                     import MetaTrader5 as mt5
                     deals = mt5.history_deals_get(position=pid)
+                    still_open = bool(mt5.positions_get(ticket=pid))
                     out_codes = (getattr(mt5, "DEAL_ENTRY_OUT", 1), getattr(mt5, "DEAL_ENTRY_INOUT", 2))
-                    return list(deals or []), out_codes
+                    return list(deals or []), out_codes, still_open
 
-                deals, out_codes = mt5_actor.execute_sync(_fetch_pos_deals)
+                deals, out_codes, still_open = mt5_actor.execute_sync(_fetch_pos_deals)
+                if still_open:
+                    # Position re-appeared on a direct ticket lookup: never report it CLOSED.
+                    continue
                 exit_deals = [d for d in deals if getattr(d, "entry", None) in out_codes] if deals else []
 
                 if exit_deals:
