@@ -1465,3 +1465,22 @@ class AIInventedSetup(Base):
 
 
 
+
+
+class StrategyResearchLog(Base):
+    """Per-pair, per-timeframe factory research memory & DSL-hash deduplication log."""
+
+    __tablename__ = "strategy_research_log"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    pair: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    family: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    tf: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    dsl_hash: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    pf: Mapped[float] = mapped_column(Numeric(10, 4), default=0.0, nullable=False)
+    expectancy: Mapped[float] = mapped_column(Numeric(12, 4), default=0.0, nullable=False)
+    max_dd: Mapped[float] = mapped_column(Numeric(10, 4), default=0.0, nullable=False)
+    trades: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    verdict: Mapped[str] = mapped_column(String(32), nullable=False, index=True)  # PASS | FAIL | SKIPPED_DUP
+    fail_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    ts: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, nullable=False, index=True)
