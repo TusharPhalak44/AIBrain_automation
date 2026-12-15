@@ -9,10 +9,9 @@ Accurately models:
 """
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from datetime import datetime, timedelta
 import logging
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional
 from backend.app.core.clock_sync import get_broker_time
 from backend.app.core.instruments import INSTRUMENT_UNIVERSE
 from backend.app.db.session import SessionLocal
@@ -67,9 +66,16 @@ class XMFeeEngine:
 
     def get_symbol_spec(self, symbol: str) -> SymbolSpec:
         """Load instrument specs from MySQL TradingPairBot or fallback defaults."""
-        sym = symbol.upper()
-        # Check fallback dict first for default values
-        fallback = XM_FALLBACK_SPECS.get(sym) or XM_FALLBACK_SPECS.get(f"{sym}#") or XM_FALLBACK_SPECS.get("GOLD#")
+        from backend.app.core.instruments import get_symbol_spec as get_core_spec
+        core_spec = get_core_spec(symbol)
+        sym = core_spec.symbol if core_spec else symbol.upper()
+        # Check fallback dict case-insensitively first for default values
+        fallback = (
+            XM_FALLBACK_SPECS.get(sym)
+            or XM_FALLBACK_SPECS.get(f"{sym.rstrip('#')}#")
+            or next((v for k, v in XM_FALLBACK_SPECS.items() if k.upper() == sym.upper()), None)
+            or XM_FALLBACK_SPECS.get("GOLD#")
+        )
 
         db_ctx = self._session if self._session is not None else None
         if db_ctx is not None:
@@ -184,8 +190,21 @@ class XMFeeEngine:
         ticks = price_diff / spec.tick_size
         gross_pnl = ticks * spec.tick_value * lots
 
-        # 2. Spread Cost
-        spread_pts = bar_spread_points if bar_spread_points > 0 else spec.default_spread_pts
+        # 2. Spread Cost (prefer bar spread -> recorded time-of-day spread -> symbol default)
+        tod_spread_pts = None
+        if bar_spread_points <= 0 and entry_time is not None:
+            try:
+                from backend.app.data_layer.cost_history import cost_history_service
+                tod_spread_pts = cost_history_service.get_tod_spread_points(
+                    symbol=symbol, dt_utc=entry_time, db=self._session
+                )
+            except Exception:
+                tod_spread_pts = None
+        spread_pts = (
+            float(bar_spread_points)
+            if bar_spread_points > 0
+            else (float(tod_spread_pts) if (tod_spread_pts is not None and tod_spread_pts > 0) else float(spec.default_spread_pts))
+        )
         spread_price = spread_pts * spec.tick_size
         spread_cost = (spread_pts * spec.tick_value) * lots
 
@@ -203,8 +222,17 @@ class XMFeeEngine:
             broker_offset_sec=broker_offset_sec,
         )
 
-        # 5. Commission Cost ($0 default on XM Ultra Low)
-        comm_cost = commission_per_lot * lots
+        # 5. Commission Cost (use recorded SymbolCostSpec commission when caller leaves default 0.0)
+        eff_comm_per_lot = float(commission_per_lot or 0.0)
+        if eff_comm_per_lot <= 0.0:
+            try:
+                from backend.app.data_layer.cost_history import cost_history_service
+                rec_spec = cost_history_service.get_symbol_cost_spec(symbol=symbol, db=self._session)
+                if rec_spec and float(rec_spec.get("commission_per_lot_usd", 0.0) or 0.0) > 0:
+                    eff_comm_per_lot = float(rec_spec["commission_per_lot_usd"])
+            except Exception:
+                pass
+        comm_cost = eff_comm_per_lot * lots
 
         # Net Realized PnL = Gross - Spread - Slippage + Swap - Commission
         net_pnl = gross_pnl - spread_cost - slippage_cost + swap_cost - comm_cost

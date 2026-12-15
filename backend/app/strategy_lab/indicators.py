@@ -11,7 +11,7 @@ Injected into the strategy execution sandbox:
 
 import numpy as np
 import pandas as pd
-from typing import List, Dict, Any, Optional, Tuple
+from typing import List, Dict, Any, Optional
 
 
 def atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
@@ -61,26 +61,18 @@ def swing_highs(df: pd.DataFrame, left: int = 3, right: int = 3) -> pd.Series:
     A bar at index k is a swing high if its high exceeds the preceding 'left' bars
     and succeeding 'right' bars.
     """
-    high = df["high"]
-    n = len(df)
-    result = pd.Series(np.nan, index=df.index, dtype=float)
-
-    for i in range(left, n - right):
-        current = high.iloc[i]
-        is_high = True
+    vals = df["high"].to_numpy(dtype=float)
+    n = len(vals)
+    out = np.full(n, np.nan, dtype=float)
+    if n > left + right:
+        center = vals[left : n - right]
+        mask = np.ones(len(center), dtype=bool)
         for l in range(1, left + 1):
-            if high.iloc[i - l] >= current:
-                is_high = False
-                break
-        if is_high:
-            for r in range(1, right + 1):
-                if high.iloc[i + r] >= current:
-                    is_high = False
-                    break
-        if is_high:
-            result.iloc[i] = current
-
-    return result
+            mask &= ~(vals[left - l : n - right - l] >= center)
+        for r in range(1, right + 1):
+            mask &= ~(vals[left + r : n - right + r] >= center)
+        out[left : n - right] = np.where(mask, center, np.nan)
+    return pd.Series(out, index=df.index, dtype=float)
 
 
 def swing_lows(df: pd.DataFrame, left: int = 3, right: int = 3) -> pd.Series:
@@ -88,26 +80,18 @@ def swing_lows(df: pd.DataFrame, left: int = 3, right: int = 3) -> pd.Series:
     Detect swing lows.
     Returns a Series of low prices where a swing low occurs, with NaN elsewhere.
     """
-    low = df["low"]
-    n = len(df)
-    result = pd.Series(np.nan, index=df.index, dtype=float)
-
-    for i in range(left, n - right):
-        current = low.iloc[i]
-        is_low = True
+    vals = df["low"].to_numpy(dtype=float)
+    n = len(vals)
+    out = np.full(n, np.nan, dtype=float)
+    if n > left + right:
+        center = vals[left : n - right]
+        mask = np.ones(len(center), dtype=bool)
         for l in range(1, left + 1):
-            if low.iloc[i - l] <= current:
-                is_low = False
-                break
-        if is_low:
-            for r in range(1, right + 1):
-                if low.iloc[i + r] <= current:
-                    is_low = False
-                    break
-        if is_low:
-            result.iloc[i] = current
-
-    return result
+            mask &= ~(vals[left - l : n - right - l] <= center)
+        for r in range(1, right + 1):
+            mask &= ~(vals[left + r : n - right + r] <= center)
+        out[left : n - right] = np.where(mask, center, np.nan)
+    return pd.Series(out, index=df.index, dtype=float)
 
 
 def detect_fvg(df: pd.DataFrame) -> pd.DataFrame:
