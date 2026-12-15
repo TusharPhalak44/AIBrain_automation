@@ -66,25 +66,9 @@ def create_app(enable_lifespan_tasks: bool = True) -> FastAPI:
 
         if enable_lifespan_tasks:
             await mt5_actor.start()
-            watchdog.start()
-            deal_reconciler.start()
-            from backend.app.ai_brain.telegram_notifier import telegram_notifier
-            deal_reconciler.telegram_notifier = telegram_notifier.notify_trade_closed_from_deal
-            telegram_service.start()
-            position_manager.start()
-            m1_trigger_watcher.start()
-            await scheduler.start()
-            await nightly_learning_scheduler.start()
-            await ai_research_scheduler.start()
 
-            # Startup MT5 unified reconciliation (SUBMITTING write-ahead recovery + open/closed deals via mt5_actor)
-            try:
-                await deal_reconciler.reconcile_all(days=3)
-            except Exception as e:
-                logger.warning(f"Startup MT5 reconciliation skipped: {e}")
-
-            # Enforce safe DEMO default on server startup & clear stale connection flags
-            # (Operator must explicitly confirm via 60s LIVE challenge to switch to LIVE during a session)
+            # Enforce safe DEMO default on server startup & hydrate MT5 BEFORE scheduler/position_manager
+            # so risk_governor reads live MT5 equity instead of falling back to SOURCE_DB_PROFILE.
             try:
                 from pathlib import Path
                 from backend.app.db.session import SessionLocal
@@ -112,13 +96,33 @@ def create_app(enable_lifespan_tasks: bool = True) -> FastAPI:
                         and Path(prof.terminal_path).exists()
                     ):
                         logger.info(f"Auto-hydrating MT5 connection for configured '{active_acc}' profile from Settings...")
-                        asyncio.create_task(mt5_connector.connect(active_acc))
+                        try:
+                            await asyncio.wait_for(mt5_connector.connect(active_acc), timeout=8.0)
+                        except Exception as conn_err:
+                            logger.warning(f"MT5 startup auto-connect did not finish in 8s: {conn_err}")
                     else:
                         logger.info(
                             f"MT5 auto-connect skipped on startup: '{active_acc}' profile credentials are not yet configured in Settings."
                         )
             except Exception as e:
                 logger.warning(f"MT5 startup auto-connect skipped: {e}")
+
+            watchdog.start()
+            deal_reconciler.start()
+            from backend.app.ai_brain.telegram_notifier import telegram_notifier
+            deal_reconciler.telegram_notifier = telegram_notifier.notify_trade_closed_from_deal
+            telegram_service.start()
+            position_manager.start()
+            m1_trigger_watcher.start()
+            await scheduler.start()
+            await nightly_learning_scheduler.start()
+            await ai_research_scheduler.start()
+
+            # Startup MT5 unified reconciliation (SUBMITTING write-ahead recovery + open/closed deals via mt5_actor)
+            try:
+                await deal_reconciler.reconcile_all(days=3)
+            except Exception as e:
+                logger.warning(f"Startup MT5 reconciliation skipped: {e}")
 
             logger.info("All background safety bridges and services active.")
 
