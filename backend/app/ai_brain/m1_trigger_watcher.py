@@ -396,6 +396,10 @@ class M1TriggerWatcher:
                     db=db,
                     target_meta=sh,
                 )
+                logger.info(
+                    f"[M1_DISPATCH] Plan #{plan.id} {sym} {plan.mode} {plan.direction} -> "
+                    f"status={disp_res.get('status') if isinstance(disp_res, dict) else disp_res}"
+                )
                 outcomes.append({
                     "plan_id": plan.id,
                     "symbol": sym,
