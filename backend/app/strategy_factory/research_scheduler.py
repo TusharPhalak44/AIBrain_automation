@@ -72,12 +72,11 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_RESEARCH_PAIRS = ["GOLD#", "EURUSD#", "GBPUSD#", "USDJPY#", "BTCUSD#"]
 DEFAULT_RESEARCH_SETUPS = [
-    "liquidity_sweep_fvg_v1",
     "session_breakout_v1",
     "ema_pullback_v1",
     "crypto_volatility_squeeze_v1",
 ]
-DEFAULT_RESEARCH_TFS = ["M15", "H1"]
+DEFAULT_RESEARCH_TFS = ["M1", "M5", "M15", "H1", "H4"]
 THREE_YEARS_DAYS = 365 * 3
 MIN_HISTORY_DAYS = 365 * 2  # Hard 2-year minimum real history data gate
 LLM_BACKOFF_BASE_SEC = 60
@@ -516,7 +515,7 @@ def select_next_research_target(
 
     if not eligible_cells:
         sym = pairs[0] if pairs else "GOLD#"
-        setup = setups[0] if setups else "liquidity_sweep_fvg_v1"
+        setup = setups[0] if setups else "session_breakout_v1"
         tf = timeframes[0] if timeframes else "M15"
         return sym, setup, tf, f"Default target {sym} x {setup} ({tf}).", None
 
