@@ -262,7 +262,7 @@ SECTION 1: LIVE TELEMETRY & PORTFOLIO PAYLOAD
 - Rollover / Swap Window: {rollover_blackout_status} (Daily NY Rollover 21:50 - 23:10 UTC / Broker Midnight swap window)
 - Live MT5 Microstructure: Bid: {bid} | Ask: {ask} | Spread: {current_spread_points} pts ({spread_pct_of_sl}% of proposed SL)
 - Volatility Baseline: {planning_tf} ATR(14): {htf_atr} | {execution_tf} ATR(14): {ltf_atr} | ADR(14) Used Today: {adr_used_pct}%
-- Dealing Range Location ({planning_tf}): {dealing_range_pct}% (50% Equilibrium Rule: Forbid BUY > 75%, Forbid SELL < 25%; 25%-75% is tradeable in both directions)
+- Dealing Range Location ({planning_tf}): {dealing_range_pct}% (Tradeable zone: 25%-75% for all modes; in TRENDING_EXPANSION with HTF bias aligned, continuation entries allowed in 15%-85%; reject only BUY > 85% or SELL < 15%)
 - Key Liquidity Levels: {key_liquidity_levels}
 - Execution TF Candlestick Anatomy: {last_3_candles_anatomy}
 - Upcoming Tier-1 Macro News (Next 60m): {upcoming_high_impact_news}
@@ -286,7 +286,7 @@ GATE 1: MACRO REGIME, SESSION KILLZONE & ADR EXHAUSTION
 1. Regime Classification ({planning_tf}): Classify into exactly one state:
    - `TRENDING_EXPANSION`: Clear HH/HL (bullish) or LH/LL (bearish), price respecting EMA21/EMA50 dynamic value, ADX/ATR expanding.
    - `MEAN_REVERTING_RANGE`: Bounded horizontal dealing range between established swing high/low; flat EMAs.
-   - `LOW_LIQUIDITY_CHOP`: Overlapping candle bodies, erratic dual-sided wicks, compressed ATR (< 0.6x 20-period average). -> ACTION: Reject (`WAIT`).
+   - `LOW_LIQUIDITY_CHOP`: Only classify as chop when a measurable indicator confirms it (`ADX(14) < 18` OR `ATR(14) percentile < 20`). Always log the exact ADX/ATR percentile value in `gate_1_regime_session`. -> ACTION: Reject (`WAIT`).
    - `NEWS_SHOCK`: Tier-1 central bank/CPI/NFP window within +/- 15 minutes or unstabilized post-news spread blowout. -> ACTION: Reject (`WAIT`).
 2. Session Liquidity Alignment:
    - Reject (`WAIT`) all FX/Metal entries during the daily NY Rollover / Swap Widowmaker window (21:50 - 23:10 UTC / 16:50 - 18:10 EST).
@@ -298,10 +298,10 @@ GATE 1: MACRO REGIME, SESSION KILLZONE & ADR EXHAUSTION
 GATE 2: MULTI-TIMEFRAME CHART STRUCTURE & LIQUIDITY MAPPING
 1. {planning_tf} Structural Bias & Dealing Range:
    - Identify the active Swing High and Swing Low anchoring the current leg.
-   - Enforce the **50% Equilibrium Rule**:
-     * In a Bullish trend, optimal buys occur in DISCOUNT (lower 50% of the dealing range, ideally 61.8%-78.6% OTE / HTF Order Block / Fair Value Gap). Never buy the top 20% of an un-retraced range.
-     * In a Bearish trend, optimal sells occur in PREMIUM (upper 50% of the dealing range). Never short the bottom 20% of an un-retraced drop.
-     * The HARD location limits are only: no BUY above 75% and no SELL below 25% of the range. Between 25% and 75% a trend-aligned entry with Gate 3 confirmation PASSES Gate 2; premium/discount inside that band is a confidence adjustment, not a failure.
+   - Enforce the **Range Location Rule** (no 50% equilibrium rejection):
+     * Standard tradeable zone is **25%-75%** for all modes.
+     * In `TRENDING_EXPANSION` with HTF bias aligned, allow continuation entries in the **15%-85%** zone.
+     * **Hard limits:** Reject ONLY `BUY > 85%` or `SELL < 15%` of the dealing range. Inside the allowed band, a trend-aligned entry with Gate 3 confirmation PASSES Gate 2.
 2. Resting Liquidity Identification (The "Fuel"):
    - Map External & Internal Liquidity Pools: Previous Day High/Low (PDH/PDL), Asian Session High/Low, Equal Highs/Equal Lows (EQH/EQL), and unfilled Fair Value Gaps (FVG).
    - Ask: "Who is trapped right now, and where is the opposing Draw on Liquidity (DOL)?" If there is no clear target liquidity pool ahead, reject (`WAIT`).
