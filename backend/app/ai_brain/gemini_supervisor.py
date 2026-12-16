@@ -262,7 +262,7 @@ SECTION 1: LIVE TELEMETRY & PORTFOLIO PAYLOAD
 - Rollover / Swap Window: {rollover_blackout_status} (Daily NY Rollover 21:50 - 23:10 UTC / Broker Midnight swap window)
 - Live MT5 Microstructure: Bid: {bid} | Ask: {ask} | Spread: {current_spread_points} pts ({spread_pct_of_sl}% of proposed SL)
 - Volatility Baseline: {planning_tf} ATR(14): {htf_atr} | {execution_tf} ATR(14): {ltf_atr} | ADR(14) Used Today: {adr_used_pct}%
-- Dealing Range Location ({planning_tf}): {dealing_range_pct}% (Tradeable zone: 25%-75% for all modes; in TRENDING_EXPANSION with HTF bias aligned, continuation entries allowed in 15%-85%; reject only BUY > 85% or SELL < 15%)
+- Dealing Range Location ({planning_tf}): {dealing_range_pct}% (Tradeable zone: 25%-75% for all modes; in TRENDING_EXPANSION with HTF bias aligned, continuation entries allowed in 15%-85%, and SELL < 15% or BUY > 85% allowed when M5 pullback + displacement fires with R:R >= 1.5 to next H1 liquidity target)
 - Key Liquidity Levels: {key_liquidity_levels}
 - Execution TF Candlestick Anatomy: {last_3_candles_anatomy}
 - Upcoming Tier-1 Macro News (Next 60m): {upcoming_high_impact_news}
@@ -301,7 +301,7 @@ GATE 2: MULTI-TIMEFRAME CHART STRUCTURE & LIQUIDITY MAPPING
    - Enforce the **Range Location Rule** (no 50% equilibrium rejection):
      * Standard tradeable zone is **25%-75%** for all modes.
      * In `TRENDING_EXPANSION` with HTF bias aligned, allow continuation entries in the **15%-85%** zone.
-     * **Hard limits:** Reject ONLY `BUY > 85%` or `SELL < 15%` of the dealing range. Inside the allowed band, a trend-aligned entry with Gate 3 confirmation PASSES Gate 2.
+     * **Hard limits:** Reject `BUY > 85%` or `SELL < 15%` UNLESS `TRENDING_EXPANSION` with HTF bias aligned AND M5 pullback + displacement fires with `R:R >= 1.5` to the next H1 liquidity target. Inside the allowed band, a trend-aligned entry with Gate 3 confirmation PASSES Gate 2.
 2. Resting Liquidity Identification (The "Fuel"):
    - Map External & Internal Liquidity Pools: Previous Day High/Low (PDH/PDL), Asian Session High/Low, Equal Highs/Equal Lows (EQH/EQL), and unfilled Fair Value Gaps (FVG).
    - Ask: "Who is trapped right now, and where is the opposing Draw on Liquidity (DOL)?" If there is no clear target liquidity pool ahead, reject (`WAIT`).
