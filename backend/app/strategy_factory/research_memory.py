@@ -8,8 +8,11 @@ from sqlalchemy.orm import Session
 from backend.app.db.models import StrategyResearchLog
 
 
+LEGACY_INVALID_VERDICT = "LEGACY_SESSION_BUG"
+
+
 def is_dsl_hash_tested(db: Session, pair: str, tf: str, dsl_hash: str) -> bool:
-    """Return True if (pair, tf, dsl_hash) already has a recorded trial."""
+    """Return True if (pair, tf, dsl_hash) already has a valid (non-legacy) recorded trial."""
     if not dsl_hash:
         return False
     return (
@@ -18,6 +21,7 @@ def is_dsl_hash_tested(db: Session, pair: str, tf: str, dsl_hash: str) -> bool:
             StrategyResearchLog.pair == pair,
             StrategyResearchLog.tf == tf,
             StrategyResearchLog.dsl_hash == dsl_hash,
+            StrategyResearchLog.verdict != LEGACY_INVALID_VERDICT,
         )
         .first()
         is not None
@@ -66,7 +70,10 @@ def build_pair_research_summary(
     """Return a compact per-pair summary of the last `limit` research trials for Gemini (<= max_chars)."""
     rows = (
         db.query(StrategyResearchLog)
-        .filter(StrategyResearchLog.pair == pair)
+        .filter(
+            StrategyResearchLog.pair == pair,
+            StrategyResearchLog.verdict != LEGACY_INVALID_VERDICT,
+        )
         .order_by(StrategyResearchLog.id.desc())
         .limit(limit)
         .all()

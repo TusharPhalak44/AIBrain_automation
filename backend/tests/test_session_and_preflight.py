@@ -98,6 +98,28 @@ def test_pair_research_summary_includes_no_signals_reason(db_session):
     assert len(summary) <= 600
 
 
+def test_legacy_session_bug_rows_excluded_from_summary_and_hash_dedup(db_session):
+    from backend.app.strategy_factory.research_memory import is_dsl_hash_tested
+
+    log_research_result(
+        db_session,
+        pair="GOLD#",
+        family="ai_dsl_legacy01",
+        tf="M5",
+        dsl_hash="legacyhash001",
+        pf=0.0,
+        expectancy=0.0,
+        max_dd=0.0,
+        trades=0,
+        verdict="LEGACY_SESSION_BUG",
+        fail_reason="LEGACY_SESSION_BUG",
+    )
+    assert is_dsl_hash_tested(db_session, "GOLD#", "M5", "legacyhash001") is False
+    summary = build_pair_research_summary(db_session, "GOLD#", limit=10, max_chars=600)
+    assert "legacyhash001" not in summary
+    assert "LEGACY_SESSION_BUG" not in summary
+
+
 def test_dsl_adapter_min_bars_scales_with_slow_ema():
     spec = SetupDSLSpec.model_validate(
         {
