@@ -42,7 +42,7 @@ NUMERIC_FEATURE_BINS: Dict[str, List[Tuple[str, float]]] = {
 }
 
 CATEGORICAL_FEATURES: Dict[str, List[Any]] = {
-    "session": ["ASIAN", "LONDON", "NEW_YORK", "LONDON_NY_OVERLAP", "OFF_HOURS"],
+    "session": ["ASIAN_RANGE", "LONDON_OPEN", "NY_OVERLAP", "NY_AFTERNOON", "OFF_HOURS"],
     "htf_bias_conflict": [True],
     "weekday": [0, 4],  # Monday open / Friday close
 }

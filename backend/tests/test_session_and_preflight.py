@@ -136,3 +136,14 @@ def test_dsl_adapter_min_bars_scales_with_slow_ema():
     )
     adapter = DSLStrategyAdapter(spec)
     assert adapter.min_bars >= 170
+
+
+def test_pattern_miner_sessions_match_canonical_infer_session_tag():
+    from backend.app.ai_brain.learning.pattern_miner import CATEGORICAL_FEATURES
+    from backend.app.core.instruments import infer_session_tag
+
+    canonical = {
+        infer_session_tag(datetime(2026, 12, 10, h, 30, tzinfo=timezone.utc))
+        for h in range(24)
+    }
+    assert set(CATEGORICAL_FEATURES["session"]) == canonical
