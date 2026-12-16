@@ -115,6 +115,8 @@ class FactoryValidationConfig:
     initial_equity: float = 10000.0
     risk_pct: float = 0.5
     count_global_trials: bool = False
+    enable_near_miss_sweep: bool = True
+    near_miss_max_variants: int = 4
 
     def min_is_trades_for_tf(self, tf: str) -> int:
         if self.min_is_trades is not None:
@@ -131,6 +133,79 @@ class FactoryValidationConfig:
         if tf_u in self.min_oos_trades_by_tf:
             return int(self.min_oos_trades_by_tf[tf_u])
         return max(1, self.min_is_trades_for_tf(tf_u) // 2)
+
+
+def is_near_miss_candidate(is_metrics: Dict[str, Any], min_is_trades: int) -> bool:
+    """Return True if a candidate is a near-miss worth a local zero-LLM parameter sweep.
+
+    Triggers when:
+      - IS expectancy > 0 but trade count < min_is_trades (needs looser frequency/session/params), OR
+      - IS profit factor is in [0.9, 1.3] (borderline edge worth local SL/TP/param tuning).
+    """
+    trades = int(is_metrics.get("trades", 0) or 0)
+    if trades <= 0:
+        return False
+    exp_r = float(is_metrics.get("expectancy_r", 0.0) or 0.0)
+    pf = float(is_metrics.get("profit_factor", 0.0) or 0.0)
+    if exp_r > 0.0 and trades < int(min_is_trades):
+        return True
+    if 0.9 <= pf <= 1.3:
+        return True
+    return False
+
+
+def generate_near_miss_sweep_specs(
+    base_spec: CombinationSpec,
+    params_schema: Dict[str, Any],
+    *,
+    max_variants: int = 4,
+    already_seen_hashes: Optional[set] = None,
+) -> List[CombinationSpec]:
+    """Build deterministic local parameter/session/SL-TP sweep variants around a near-miss (zero LLM)."""
+    seen = set(already_seen_hashes or set())
+    seen.add(base_spec.combo_hash)
+    out: List[CombinationSpec] = []
+
+    def _add(cand: CombinationSpec) -> None:
+        if len(out) >= max_variants:
+            return
+        if cand.combo_hash not in seen:
+            seen.add(cand.combo_hash)
+            out.append(cand)
+
+    # 1. If session is restricted, widen to ALL to boost trade count
+    if str(base_spec.session_window or "ALL").upper() != "ALL":
+        d = base_spec.to_canonical_dict()
+        d["session_window"] = "ALL"
+        _add(CombinationSpec(**{k: v for k, v in d.items() if k in CombinationSpec.__dataclass_fields__}))
+
+    # 2. If HTF filter is restrictive, try NONE to boost frequency
+    if str(base_spec.htf_filter or "NONE").upper() != "NONE":
+        d = base_spec.to_canonical_dict()
+        d["htf_filter"] = "NONE"
+        _add(CombinationSpec(**{k: v for k, v in d.items() if k in CombinationSpec.__dataclass_fields__}))
+
+    # 3. Strategy parameter neighbors
+    for nb in generate_param_neighbors(base_spec, params_schema or {}, max_neighbors=max_variants):
+        _add(nb)
+
+    # 4. Local SL/TP tweaks
+    for sl_delta, tp_delta in ((0.3, 0.0), (-0.3, 0.3), (0.0, -0.3)):
+        if len(out) >= max_variants:
+            break
+        d = base_spec.to_canonical_dict()
+        sl_r = dict(d.get("sl_rule") or {})
+        tp_r = dict(d.get("tp_rule") or {})
+        cur_sl = float(sl_r.get("atr_mult", 1.5))
+        cur_tp1 = float(tp_r.get("tp1_r", 1.5))
+        sl_r["atr_mult"] = round(max(0.8, min(3.5, cur_sl + sl_delta)), 3)
+        tp_r["tp1_r"] = round(max(1.0, min(4.0, cur_tp1 + tp_delta)), 3)
+        tp_r["tp2_r"] = round(max(tp_r["tp1_r"] + 0.5, float(tp_r.get("tp2_r", 2.5))), 3)
+        d["sl_rule"] = sl_r
+        d["tp_rule"] = tp_r
+        _add(CombinationSpec(**{k: v for k, v in d.items() if k in CombinationSpec.__dataclass_fields__}))
+
+    return out[:max_variants]
 
 
 def _dec(val: Any, places: int = 4) -> Decimal:
@@ -666,10 +741,70 @@ class StrategyFactory:
                     )
 
         # ------------------------------------------------------------------
+        # Stage 2.5: Local Near-Miss Parameter Sweep (Zero LLM!)
+        # ------------------------------------------------------------------
+        near_miss_trials_count = 0
+        if self.cfg.enable_near_miss_sweep and self.cfg.near_miss_max_variants > 0 and trial_records:
+            base_records = list(trial_records)
+            for rec in base_records:
+                base_spec = rec["spec"]
+                min_is_req = self.cfg.min_is_trades_for_tf(base_spec.signal_tf)
+                if not is_near_miss_candidate(rec["is_metrics"], min_is_req):
+                    continue
+                strat = self._resolve_strategy(base_spec.strategy_id)
+                sweep_specs = generate_near_miss_sweep_specs(
+                    base_spec,
+                    getattr(strat, "params_schema", {}) or {},
+                    max_variants=int(self.cfg.near_miss_max_variants),
+                    already_seen_hashes=seen_hashes,
+                )
+                for sw_spec in sweep_specs:
+                    ch = sw_spec.combo_hash
+                    if ch in seen_hashes:
+                        continue
+                    seen_hashes.add(ch)
+                    near_miss_trials_count += 1
+                    sw_is = self._eval_slice(sw_spec, is_df, htf_is, cost_snapshot, news_events)
+                    sw_is_m = compute_window_metrics(
+                        sw_is["trades"],
+                        period_start_utc=is_start_utc,
+                        period_end_utc=is_end_utc,
+                        n_trials=1,
+                        initial_equity=self.cfg.initial_equity,
+                        mc_resamples=min(250, self.cfg.mc_resamples),
+                        seed=self.cfg.seed,
+                        lambda_dd=self.cfg.lambda_dd,
+                    )
+                    sw_wf_tr, sw_wf_eq = self._eval_wf_concatenated(sw_spec, wf_folds, cost_snapshot, news_events)
+                    sw_wf_m = compute_window_metrics(
+                        sw_wf_tr,
+                        period_start_utc=wf_start_utc,
+                        period_end_utc=wf_end_utc,
+                        n_trials=1,
+                        initial_equity=self.cfg.initial_equity,
+                        mc_resamples=self.cfg.mc_resamples,
+                        seed=self.cfg.seed,
+                        lambda_dd=self.cfg.lambda_dd,
+                    )
+                    sw_combo = self._ensure_combination(db, sw_spec)
+                    trial_records.append(
+                        {
+                            "spec": sw_spec,
+                            "combo_row": sw_combo,
+                            "source": "NEAR_MISS_SWEEP",
+                            "is_out": sw_is,
+                            "is_metrics": sw_is_m,
+                            "wf_trades": sw_wf_tr,
+                            "wf_eq": sw_wf_eq,
+                            "wf_metrics": sw_wf_m,
+                        }
+                    )
+
+        # ------------------------------------------------------------------
         # Stage 3: Multiple-Testing Correction using TOTAL trials (Requirement #2)
         # ------------------------------------------------------------------
-        # Count EVERY trial tried: grid + all Optuna trials (even duplicates) + prior runs!
-        run_trials_total = len(jobs_to_eval) + optuna_trials_count
+        # Count EVERY trial tried: grid + all Optuna trials (even duplicates) + near-miss sweeps + prior runs!
+        run_trials_total = len(jobs_to_eval) + optuna_trials_count + near_miss_trials_count
         total_trials_cumulative = prior_trials + run_trials_total
         run_row.n_trials = run_trials_total
         run_row.total_trials_cumulative = total_trials_cumulative
@@ -1015,6 +1150,7 @@ class StrategyFactory:
             "timeframe": vault.timeframe,
             "strategy_family": family,
             "n_trials_this_run": run_trials_total,
+            "near_miss_sweeps_run": near_miss_trials_count,
             "total_trials_cumulative": total_trials_cumulative,
             "unique_combinations_evaluated": len(trial_records),
             "passed_count": len(passed_combinations),
