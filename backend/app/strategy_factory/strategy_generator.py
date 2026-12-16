@@ -47,6 +47,10 @@ from backend.app.db.models import (
 from backend.app.execution.strategy_adapters import get_strategy, list_strategies, register_dynamic_strategy
 from backend.app.execution.strategy_protocol import Signal, validate_strategy_params
 from backend.app.strategy_factory.metrics import MIN_EVIDENCE_TRADES, cap_profit_factor
+from backend.app.strategy_factory.research_memory import (
+    build_pair_research_summary,
+    is_dsl_hash_tested,
+)
 from backend.app.strategy_factory.search_space import CombinationSpec, compute_combo_hash
 from backend.app.strategy_factory.setup_dsl import (
     DSLStrategyAdapter,
@@ -1312,6 +1316,7 @@ class StrategyGenerator:
         parent_proposal: Optional[AIStrategyProposal] = None,
         existing_hashes_count: int = 0,
         dont_rules: Optional[List[OperatorRule]] = None,
+        pair_summary: str = "",
     ) -> str:
         strat = get_strategy(target_setup)
         schema_json = json.dumps(strat.params_schema, indent=2, sort_keys=True)
@@ -1325,6 +1330,7 @@ class StrategyGenerator:
         dont_block = format_dont_rules_hard_constraints(
             dont_rules or [], target_symbol=target_symbol, target_setup=target_setup
         )
+        summary_block = f"\nPAIR RESEARCH MEMORY (<=600 chars):\n{pair_summary[:600]}\n" if pair_summary else ""
 
         return (
             "You are a quantitative trading researcher proposing ONE concrete strategy specification "
@@ -1333,7 +1339,8 @@ class StrategyGenerator:
             f"TARGET CELL: symbol={target_symbol}, strategy_id={target_setup}, signal_tf={target_tf}\n"
             f"PRIOR TESTED SPECS COUNT: {existing_hashes_count}\n"
             f"STRATEGY PARAMS SCHEMA for {target_setup}:\n{schema_json}\n"
-            f"{parent_block}\n"
+            f"{parent_block}"
+            f"{summary_block}\n"
             "HARD CONSTRAINTS (NEVER VIOLATE — VIOLATIONS ARE IMMEDIATELY REJECTED):\n"
             f"{dont_block}\n"
             "- Honor active operator DO rules and learn from prior operator rejections and failed runs.\n"
@@ -1651,6 +1658,7 @@ class StrategyGenerator:
         source_label = "OPERATOR" if override_raw_spec is not None else "TEMPLATE"
         llm_model_label = "OPERATOR" if override_raw_spec is not None else "TEMPLATE"
         if raw_spec is None:
+            pair_summary = build_pair_research_summary(db, target_symbol.upper(), limit=20, max_chars=600)
             prompt = self._build_prompt(
                 target_symbol=target_symbol,
                 target_setup=target_setup,
@@ -1659,6 +1667,7 @@ class StrategyGenerator:
                 parent_proposal=parent_proposal,
                 existing_hashes_count=len(existing_specs),
                 dont_rules=dont_rules,
+                pair_summary=pair_summary,
             )
             self._last_llm_model_used = None
             llm_spec = self._call_llm(db, prompt, symbol=target_symbol, call_purpose="AI_STRATEGY_GEN")
@@ -1699,11 +1708,15 @@ class StrategyGenerator:
             status = "FILTERED_BY_RULE"
             filter_reason = block_reason
         else:
-            # 2. Near-identical spec deduplication (ZERO trials consumed if duplicate!)
-            is_dup, dup_reason = find_near_duplicate_spec(spec, existing_specs)
-            if is_dup:
+            # 2. Research memory DSL-hash skip + near-identical spec deduplication (ZERO trials consumed if duplicate!)
+            if is_dsl_hash_tested(db, spec.symbol, spec.signal_tf, spec.combo_hash):
                 status = "DEDUPED"
-                filter_reason = dup_reason
+                filter_reason = f"DSL_HASH_ALREADY_TESTED: {spec.combo_hash[:12]} already logged in strategy_research_log."
+            else:
+                is_dup, dup_reason = find_near_duplicate_spec(spec, existing_specs)
+                if is_dup:
+                    status = "DEDUPED"
+                    filter_reason = dup_reason
 
         proposal = AIStrategyProposal(
             proposal_hash=spec.combo_hash,
@@ -1745,6 +1758,7 @@ class StrategyGenerator:
         context: Dict[str, Any],
         existing_setups: List[AIInventedSetup],
         dont_rules: Optional[List[OperatorRule]] = None,
+        pair_summary: str = "",
     ) -> str:
         existing_summary = [
             {
@@ -1759,6 +1773,7 @@ class StrategyGenerator:
         dont_block = format_dont_rules_hard_constraints(
             dont_rules or [], target_symbol=target_symbol, target_setup=None
         )
+        summary_block = f"PAIR RESEARCH MEMORY:\n{pair_summary[:600]}\n\n" if pair_summary else ""
         ctx_compact = json.dumps(
             {
                 "leaderboard": context.get("leaderboard", [])[:5],
@@ -1778,6 +1793,7 @@ class StrategyGenerator:
             "4. Target ≥100 trades over 3 years of real data (avoid stacking too many restrictive filters).\n"
             '5. "mode" must be exactly "SCALP" or "SWING" (not DAY_TRADE, INTRADAY, BREAKOUT, ...).\n\n'
             f"TARGET: symbol={target_symbol}, signal_tf={target_tf}\n\n"
+            f"{summary_block}"
             f"{build_dsl_catalog_prompt_text()}\n"
             f"RESEARCH CONTEXT:\n{ctx_compact}\n\n"
             "REQUIRED JSON OUTPUT FORMAT:\n"
@@ -1894,12 +1910,14 @@ class StrategyGenerator:
         source_label = "LLM_NEW_SETUP"
 
         if raw_dsl is None:
+            pair_summary = build_pair_research_summary(db, target_symbol.upper(), limit=20, max_chars=600)
             prompt = self._build_new_setup_prompt(
                 target_symbol=target_symbol,
                 target_tf=target_tf,
                 context=context,
                 existing_setups=existing_rows,
                 dont_rules=dont_rules,
+                pair_summary=pair_summary,
             )
             self._last_llm_model_used = None
             llm_out = self._call_llm(db, prompt, symbol=target_symbol, call_purpose="AI_NEW_SETUP_INVENTION")
@@ -1972,24 +1990,28 @@ class StrategyGenerator:
 
         family_id = make_dsl_family_id(logic_hash)
 
-        # 3. Deduplicate by canonical `logic_hash` (and block BANNED logic immediately!)
-        if logic_hash in existing_by_hash:
-            dup_setup = existing_by_hash[logic_hash]
-            is_banned = str(dup_setup.status or "").upper() == "BANNED"
+        # 3. Deduplicate by canonical `logic_hash` (both AIInventedSetup AND strategy_research_log!)
+        if logic_hash in existing_by_hash or is_dsl_hash_tested(db, dsl_spec.symbol.upper(), dsl_spec.signal_tf, logic_hash):
+            dup_setup = existing_by_hash.get(logic_hash)
+            is_banned = bool(dup_setup is not None and str(dup_setup.status or "").upper() == "BANNED")
             dup_prop = AIStrategyProposal(
                 proposal_hash=logic_hash,
                 symbol=dsl_spec.symbol.upper(),
                 timeframe=dsl_spec.signal_tf,
-                setup_type=dup_setup.family_id,
-                strategy_id=dup_setup.family_id,
+                setup_type=dup_setup.family_id if dup_setup else family_id,
+                strategy_id=dup_setup.family_id if dup_setup else family_id,
                 spec_json=json.dumps(dsl_public),
                 rationale=dsl_spec.rationale,
                 selection_reason=selection_reason,
                 status="FILTERED_BY_RULE" if is_banned else "DEDUPED",
                 filter_reason=(
                     f"BANNED_SETUP_FAMILY: Logic matches banned family '{dup_setup.name}' ({dup_setup.family_id})."
-                    if is_banned
-                    else f"DSL_LOGIC_DUPLICATE: Identical logic hash already exists as '{dup_setup.name}' ({dup_setup.family_id})."
+                    if is_banned and dup_setup is not None
+                    else (
+                        f"DSL_LOGIC_DUPLICATE: Identical logic hash already exists as '{dup_setup.name}' ({dup_setup.family_id})."
+                        if dup_setup is not None
+                        else f"DSL_HASH_ALREADY_TESTED: {logic_hash[:12]} already logged in strategy_research_log."
+                    )
                 ),
                 operator_review_status="REJECTED",
                 created_by=source_label,

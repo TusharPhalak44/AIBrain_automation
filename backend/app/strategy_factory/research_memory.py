@@ -57,8 +57,13 @@ def log_research_result(
     return row
 
 
-def build_pair_research_summary(db: Session, pair: str, limit: int = 20) -> str:
-    """Return a compact per-pair summary of the last `limit` research trials for Gemini."""
+def build_pair_research_summary(
+    db: Session,
+    pair: str,
+    limit: int = 20,
+    max_chars: int = 600,
+) -> str:
+    """Return a compact per-pair summary of the last `limit` research trials for Gemini (<= max_chars)."""
     rows = (
         db.query(StrategyResearchLog)
         .filter(StrategyResearchLog.pair == pair)
@@ -68,11 +73,19 @@ def build_pair_research_summary(db: Session, pair: str, limit: int = 20) -> str:
     )
     if not rows:
         return f"No prior research trials recorded for {pair}."
-    lines = [f"Last {len(rows)} research trials for {pair}:"]
+    lines = [f"Last {len(rows)} trials for {pair}:"]
+    total_len = len(lines[0])
     for r in rows:
-        reason = f" ({r.fail_reason[:60]})" if r.fail_reason else ""
-        lines.append(
-            f"- {r.family} [{r.tf}] hash={r.dsl_hash[:8]}: {r.verdict} "
-            f"PF={float(r.pf):.2f} Exp={float(r.expectancy):.2f} DD={float(r.max_dd):.1f}% n={r.trades}{reason}"
+        reason = f" ({r.fail_reason[:28]})" if r.fail_reason else ""
+        fam = str(r.family or "")[:20]
+        h8 = str(r.dsl_hash or "")[:8]
+        line = (
+            f"- {fam}[{r.tf}] {h8} {r.verdict} "
+            f"PF={float(r.pf):.2f} E={float(r.expectancy):.2f} DD={float(r.max_dd):.1f}% n={r.trades}{reason}"
         )
-    return "\n".join(lines)
+        if total_len + 1 + len(line) > max_chars:
+            break
+        lines.append(line)
+        total_len += 1 + len(line)
+    out = "\n".join(lines)
+    return out[:max_chars]

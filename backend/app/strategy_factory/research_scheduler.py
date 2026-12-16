@@ -51,6 +51,10 @@ from backend.app.strategy_factory.factory import (
     StrategyFactory,
 )
 from backend.app.strategy_factory.metrics import MIN_EVIDENCE_TRADES
+from backend.app.strategy_factory.research_memory import (
+    is_dsl_hash_tested,
+    log_research_result,
+)
 from backend.app.strategy_factory.search_space import CombinationSpec
 from backend.app.strategy_factory.strategy_generator import (
     LLMProposalError,
@@ -922,10 +926,42 @@ def execute_proposal_in_factory(
         proposal.filter_reason = block_reason
         proposal.updated_at_utc = now_utc()
         db.commit()
+        try:
+            log_research_result(
+                db,
+                pair=spec.symbol,
+                family=spec.strategy_id,
+                tf=spec.signal_tf,
+                dsl_hash=proposal.proposal_hash or spec.combo_hash,
+                pf=0.0,
+                expectancy=0.0,
+                max_dd=0.0,
+                trades=0,
+                verdict="FILTERED_BY_RULE",
+                fail_reason=block_reason,
+            )
+        except Exception as mem_exc:
+            logger.debug(f"research_memory log skipped: {mem_exc}")
         return {
             "proposal_id": proposal.id,
             "status": "FILTERED_BY_RULE",
             "reason": block_reason,
+            "trials_consumed": 0,
+            "passed": False,
+        }
+
+    # Skip before factory if (pair, tf, dsl_hash) was already tested in strategy_research_log
+    dsl_hash_key = str(proposal.proposal_hash or spec.combo_hash)
+    if is_dsl_hash_tested(db, spec.symbol, spec.signal_tf, dsl_hash_key):
+        dup_msg = f"DSL_HASH_ALREADY_TESTED: {dsl_hash_key[:12]} already recorded for {spec.symbol} {spec.signal_tf}."
+        proposal.status = "DEDUPED"
+        proposal.filter_reason = dup_msg
+        proposal.updated_at_utc = now_utc()
+        db.commit()
+        return {
+            "proposal_id": proposal.id,
+            "status": "DEDUPED",
+            "reason": dup_msg,
             "trials_consumed": 0,
             "passed": False,
         }
@@ -1028,17 +1064,65 @@ def execute_proposal_in_factory(
     proposal.updated_at_utc = now_utc()
     db.commit()
 
-    passed_ids = res.get("passed_combination_ids") or []
+    passed_ids = res.get("passed_combination_ids") or [
+        int(pc["combination_id"]) for pc in (res.get("passed_combinations") or []) if pc.get("combination_id")
+    ]
+    did_pass = bool(combo and combo.id in passed_ids)
+
+    # Record every factory verdict into strategy_research_log (research_memory)
+    try:
+        wf_row = (
+            db.query(FactoryBacktestResult)
+            .filter(
+                FactoryBacktestResult.combination_id == combo.id,
+                FactoryBacktestResult.run_id == int(res["run_id"]),
+                FactoryBacktestResult.window_type == "WF_OOS",
+            )
+            .order_by(desc(FactoryBacktestResult.id))
+            .first()
+            if combo is not None
+            else None
+        )
+        is_row = (
+            db.query(FactoryBacktestResult)
+            .filter(
+                FactoryBacktestResult.combination_id == combo.id,
+                FactoryBacktestResult.run_id == int(res["run_id"]),
+                FactoryBacktestResult.window_type == "IS",
+            )
+            .order_by(desc(FactoryBacktestResult.id))
+            .first()
+            if combo is not None
+            else None
+        )
+        metric_row = wf_row if (wf_row is not None and int(wf_row.trades or 0) > 0) else (is_row or wf_row)
+        fail_list = json.loads(wf_row.fail_reasons_json or "[]") if wf_row is not None else []
+        log_research_result(
+            db,
+            pair=spec.symbol,
+            family=spec.strategy_id,
+            tf=spec.signal_tf,
+            dsl_hash=dsl_hash_key,
+            pf=float(metric_row.profit_factor) if metric_row is not None else 0.0,
+            expectancy=float(metric_row.expectancy_r) if metric_row is not None else 0.0,
+            max_dd=float(metric_row.max_dd_pct) if metric_row is not None else 0.0,
+            trades=int(metric_row.trades) if metric_row is not None else 0,
+            verdict="PASS" if did_pass else "FAIL",
+            fail_reason=(None if did_pass else (", ".join(str(x) for x in fail_list) or combo_status)),
+        )
+    except Exception as mem_exc:
+        logger.debug(f"research_memory factory log skipped: {mem_exc}")
+
     return {
         "proposal_id": proposal.id,
         "status": "TESTED",
         "factory_run_id": int(res["run_id"]),
         "combination_id": combo.id if combo else None,
         "combination_status": combo_status,
-        "passed": bool(combo and combo.id in passed_ids),
-        "n_trials": int(res.get("n_trials", 1)),
+        "passed": did_pass,
+        "n_trials": int(res.get("n_trials_this_run", res.get("n_trials", 1))),
         "total_trials_cumulative": int(res.get("total_trials_cumulative", 1)),
-        "gate_summary": res.get("gate_summary", {}),
+        "gate_summary": res.get("gate_rejections", res.get("gate_summary", {})),
         "max_allowed_status": FACTORY_MAX_STATUS,
     }
 
@@ -1453,6 +1537,22 @@ class AIResearchScheduler:
             cfg.last_cycle_at_utc = now_utc()
             cfg.last_cycle_summary = summary
             db.commit()
+            try:
+                log_research_result(
+                    db,
+                    pair=str(proposal.symbol or target_symbol).upper(),
+                    family=str(proposal.setup_type or target_setup),
+                    tf=str(proposal.timeframe or target_tf).upper(),
+                    dsl_hash=str(proposal.proposal_hash or ""),
+                    pf=0.0,
+                    expectancy=0.0,
+                    max_dd=0.0,
+                    trades=0,
+                    verdict=str(proposal.status),
+                    fail_reason=proposal.filter_reason,
+                )
+            except Exception as mem_exc:
+                logger.debug(f"research_memory filtered log skipped: {mem_exc}")
             return {
                 "status": proposal.status,
                 "cycle_mode": eff_mode,

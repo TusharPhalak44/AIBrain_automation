@@ -31,3 +31,25 @@ def test_strategy_research_log_dedupe_and_summary(db_session):
     assert "session_breakout_v1" in summary
     assert "abc12345" in summary
     assert "PASS" in summary
+    assert len(summary) <= 600
+
+
+def test_build_pair_research_summary_caps_at_600_chars(db_session):
+    for i in range(25):
+        log_research_result(
+            db_session,
+            pair="EURUSD#",
+            family=f"long_strategy_family_name_{i}",
+            tf="M15",
+            dsl_hash=f"hash_{i:016d}",
+            pf=1.05,
+            expectancy=-0.02,
+            max_dd=12.4,
+            trades=42,
+            verdict="FAIL",
+            fail_reason="INSUFFICIENT_IS_TRADES_VERY_LONG_REASON_TEXT_HERE",
+        )
+    summary = build_pair_research_summary(db_session, "EURUSD#", limit=20, max_chars=600)
+    assert len(summary) <= 600
+    assert "EURUSD#" in summary
+
