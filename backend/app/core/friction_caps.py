@@ -31,7 +31,7 @@ LEGACY_SPREAD_CAP_PCT: Dict[str, float] = {"SCALP": 15.0, "SWING": 6.0}
 
 # (SCALP cap %, SWING cap %) of SL distance, keyed by canonical symbol.
 SPREAD_CAP_PCT_OF_SL: Dict[str, Tuple[float, float]] = {
-    "GOLD#": (15.0, 6.0),
+    "GOLD#": (15.0, 12.0),
     "SILVER#": (15.0, 12.0),
     "OILCash#": (15.0, 8.0),
     "BRENTCash#": (15.0, 8.0),
