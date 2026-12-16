@@ -659,12 +659,14 @@ def check_real_data_readiness(
     symbol: str,
     timeframe: str,
     *,
-    min_history_days: int = MIN_HISTORY_DAYS,
+    min_history_days: Optional[int] = None,
 ) -> Tuple[bool, Optional[pd.DataFrame], Dict[str, pd.DataFrame], str, str]:
-    """Verify real history >= 2 years (730 days) AND passing Phase 2 DataQualityReport.
+    """Verify real history (>= 60 days for M1/M5, >= 2 years for M15/H1/H4) AND passing Phase 2 DataQualityReport.
 
     Returns `(ok, df, htf_dfs, data_src, reason)`.
     """
+    tf_u = str(timeframe or "M15").strip().upper()
+    req_days = int(min_history_days) if min_history_days is not None else (60 if tf_u in ("M1", "M5") else MIN_HISTORY_DAYS)
     df, htf_dfs, data_src = load_real_3y_bars_for_factory(symbol, timeframe)
     if df is None or len(df) < 120:
         return (
@@ -674,22 +676,22 @@ def check_real_data_readiness(
             data_src,
             (
                 f"INSUFFICIENT_HISTORY: Only {0 if df is None else len(df)} real bars available for "
-                f"{symbol.upper()} {timeframe.upper()} ({data_src}); minimum {min_history_days} days (2 years) required."
+                f"{symbol.upper()} {tf_u} ({data_src}); minimum {req_days} days required."
             ),
         )
 
     times = pd.to_datetime(df["time"], utc=True)
     span_days = float((times.iloc[-1] - times.iloc[0]).total_seconds() / 86400.0)
-    if span_days < float(min_history_days):
+    if span_days < float(req_days):
         return (
             False,
             df,
             htf_dfs,
             data_src,
             (
-                f"INSUFFICIENT_HISTORY: {symbol.upper()} {timeframe.upper()} has only {span_days:.1f} days "
+                f"INSUFFICIENT_HISTORY: {symbol.upper()} {tf_u} has only {span_days:.1f} days "
                 f"of real history ({len(df)} bars, {times.iloc[0].strftime('%Y-%m-%d')} to "
-                f"{times.iloc[-1].strftime('%Y-%m-%d')}); minimum {min_history_days} days (2 years) required."
+                f"{times.iloc[-1].strftime('%Y-%m-%d')}); minimum {req_days} days required."
             ),
         )
 
