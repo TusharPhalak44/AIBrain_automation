@@ -140,7 +140,7 @@ def is_near_miss_candidate(is_metrics: Dict[str, Any], min_is_trades: int) -> bo
 
     Triggers when:
       - IS expectancy > 0 but trade count < min_is_trades (needs looser frequency/session/params), OR
-      - IS profit factor is in [0.9, 1.3] (borderline edge worth local SL/TP/param tuning).
+      - IS profit factor is in [0.85, 1.3] (borderline edge worth local SL/TP/param tuning).
     """
     trades = int(is_metrics.get("trades", 0) or 0)
     if trades <= 0:
@@ -149,7 +149,7 @@ def is_near_miss_candidate(is_metrics: Dict[str, Any], min_is_trades: int) -> bo
     pf = float(is_metrics.get("profit_factor", 0.0) or 0.0)
     if exp_r > 0.0 and trades < int(min_is_trades):
         return True
-    if 0.9 <= pf <= 1.3:
+    if 0.85 <= pf <= 1.3:
         return True
     return False
 
