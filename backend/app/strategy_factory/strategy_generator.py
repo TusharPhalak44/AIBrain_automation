@@ -1700,10 +1700,15 @@ class StrategyGenerator:
             fallback_tf=target_tf,
         )
 
-        # 1. Pre-test operator DONT rule filter with local deterministic repair before rejecting (ZERO retries, ZERO trials!)
-        spec, blocked, block_reason = _repair_spec_locally_against_dont_rules(
-            spec, dont_rules, custom_python_code=custom_code
-        )
+        # 1. Pre-test operator DONT rule filter (for LLM outputs, attempt local repair first; explicit override_raw_spec is strictly checked as-is)
+        if override_raw_spec is None:
+            spec, blocked, block_reason = _repair_spec_locally_against_dont_rules(
+                spec, dont_rules, custom_python_code=custom_code
+            )
+        else:
+            blocked, block_reason, _ = evaluate_operator_dont_rules(
+                spec, dont_rules, custom_python_code=custom_code
+            )
         status = "PROPOSED"
         filter_reason: Optional[str] = None
         if blocked:

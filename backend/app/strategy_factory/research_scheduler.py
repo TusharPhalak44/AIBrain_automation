@@ -1035,6 +1035,8 @@ def execute_proposal_in_factory(
         optuna_top_k=0,
         max_workers=1,
         count_global_trials=True,
+        enable_near_miss_sweep=True,
+        near_miss_max_variants=4,
     )
     cfg.count_global_trials = True
 

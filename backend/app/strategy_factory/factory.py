@@ -115,7 +115,7 @@ class FactoryValidationConfig:
     initial_equity: float = 10000.0
     risk_pct: float = 0.5
     count_global_trials: bool = False
-    enable_near_miss_sweep: bool = True
+    enable_near_miss_sweep: bool = False
     near_miss_max_variants: int = 4
 
     def min_is_trades_for_tf(self, tf: str) -> int:
