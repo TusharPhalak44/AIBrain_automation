@@ -24,6 +24,7 @@ from backend.app.db.models import (
     FactoryRun,
     LearnedPairRule,
     OperatorRule,
+    StrategyWallet,
 )
 from backend.app.db.session import get_db
 from backend.app.execution.strategy_adapters import list_strategies
@@ -1042,3 +1043,73 @@ def decide_ai_invented_setup(
         "family_id": s.family_id,
         "operator_rule": created_rule,
     }
+
+
+@router.get("/wallet")
+def get_strategy_wallet(
+    limit: int = Query(100, ge=1, le=500),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """List Strategy Wallet entries (DEMO auto-enabled at min lot; LIVE strictly manual)."""
+    from backend.app.strategy_factory.strategy_wallet import (
+        evaluate_wallet_demo_retirement,
+        list_wallet_entries,
+    )
+
+    eval_summary = evaluate_wallet_demo_retirement(db)
+    items = list_wallet_entries(db, limit=limit)
+    return {
+        "count": len(items),
+        "items": items,
+        "demo_retirement_check": eval_summary,
+    }
+
+
+@router.post("/wallet/{wallet_id}/toggle")
+def toggle_wallet_demo(wallet_id: int, db: Session = Depends(get_db)) -> Dict[str, Any]:
+    """Toggle DEMO execution on/off for a Strategy Wallet entry (never touches LIVE)."""
+    from backend.app.strategy_factory.strategy_wallet import serialize_wallet_row
+
+    row = db.query(StrategyWallet).filter(StrategyWallet.id == wallet_id).first()
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"Wallet entry #{wallet_id} not found.")
+    if row.status == "RETIRED":
+        raise HTTPException(status_code=400, detail="Retired wallet strategy cannot be re-enabled.")
+    row.demo_enabled = not bool(row.demo_enabled)
+    row.status = "DEMO_ACTIVE" if row.demo_enabled else "DEMO_PAUSED"
+    row.live_enabled = False
+    row.updated_at_utc = now_utc()
+    db.commit()
+    db.refresh(row)
+    return {"status": "UPDATED", "item": serialize_wallet_row(row)}
+
+
+@router.post("/wallet/{wallet_id}/retire")
+def retire_wallet_entry(
+    wallet_id: int,
+    reason: str = Query("Manually retired by operator"),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Retire a Strategy Wallet entry from DEMO execution."""
+    from backend.app.strategy_factory.strategy_wallet import serialize_wallet_row
+
+    row = db.query(StrategyWallet).filter(StrategyWallet.id == wallet_id).first()
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"Wallet entry #{wallet_id} not found.")
+    row.status = "RETIRED"
+    row.demo_enabled = False
+    row.live_enabled = False
+    row.retire_reason = reason[:300]
+    row.updated_at_utc = now_utc()
+    db.commit()
+    db.refresh(row)
+    return {"status": "RETIRED", "item": serialize_wallet_row(row)}
+
+
+@router.post("/wallet/evaluate")
+def evaluate_wallet_entries(db: Session = Depends(get_db)) -> Dict[str, Any]:
+    """Run 20-trade DEMO expectancy auto-retirement pass across Strategy Wallet."""
+    from backend.app.strategy_factory.strategy_wallet import evaluate_wallet_demo_retirement
+
+    return evaluate_wallet_demo_retirement(db)
+

@@ -1485,3 +1485,38 @@ class StrategyResearchLog(Base):
     verdict: Mapped[str] = mapped_column(String(32), nullable=False, index=True)  # PASS | FAIL | SKIPPED_DUP
     fail_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     ts: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, nullable=False, index=True)
+
+
+class StrategyWallet(Base):
+    """Auto-managed DEMO Strategy Wallet for passing Auto-Research strategies (LIVE promotion strictly manual)."""
+
+    __tablename__ = "strategy_wallet"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    combination_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("combinations.id"), nullable=True, index=True
+    )
+    proposal_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("ai_strategy_proposals.id"), nullable=True
+    )
+    symbol: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    timeframe: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    strategy_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    dsl_hash: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    spec_json: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(String(24), default="DEMO_ACTIVE", nullable=False, index=True)  # DEMO_ACTIVE | DEMO_PAUSED | RETIRED
+    demo_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    min_lot_only: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    live_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)  # Always False on auto-add; LIVE is manual
+    backtest_pf: Mapped[float] = mapped_column(Numeric(10, 4), default=0.0, nullable=False)
+    backtest_expectancy_r: Mapped[float] = mapped_column(Numeric(12, 4), default=0.0, nullable=False)
+    backtest_max_dd_pct: Mapped[float] = mapped_column(Numeric(10, 4), default=0.0, nullable=False)
+    backtest_trades: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    demo_trades: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    demo_expectancy_r: Mapped[float] = mapped_column(Numeric(12, 4), default=0.0, nullable=False)
+    retire_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, nullable=False, index=True)
+    updated_at_utc: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=now_utc, onupdate=now_utc, nullable=False
+    )

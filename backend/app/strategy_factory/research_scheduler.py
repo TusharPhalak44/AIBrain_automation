@@ -55,6 +55,10 @@ from backend.app.strategy_factory.research_memory import (
     is_dsl_hash_tested,
     log_research_result,
 )
+from backend.app.strategy_factory.strategy_wallet import (
+    add_passing_strategy_to_wallet,
+    evaluate_wallet_demo_retirement,
+)
 from backend.app.strategy_factory.search_space import CombinationSpec
 from backend.app.strategy_factory.strategy_generator import (
     LLMProposalError,
@@ -1112,8 +1116,24 @@ def execute_proposal_in_factory(
             verdict="PASS" if did_pass else "FAIL",
             fail_reason=(None if did_pass else (", ".join(str(x) for x in fail_list) or combo_status)),
         )
+        if did_pass:
+            add_passing_strategy_to_wallet(
+                db,
+                combination_id=combo.id if combo else None,
+                proposal_id=proposal.id,
+                symbol=spec.symbol,
+                timeframe=spec.signal_tf,
+                strategy_id=spec.strategy_id,
+                dsl_hash=dsl_hash_key,
+                name=f"{spec.symbol} {spec.signal_tf} {spec.strategy_id}",
+                spec_json=spec.canonical_json(),
+                pf=float(metric_row.profit_factor) if metric_row is not None else 0.0,
+                expectancy_r=float(metric_row.expectancy_r) if metric_row is not None else 0.0,
+                max_dd_pct=float(metric_row.max_dd_pct) if metric_row is not None else 0.0,
+                trades=int(metric_row.trades) if metric_row is not None else 0,
+            )
     except Exception as mem_exc:
-        logger.debug(f"research_memory factory log skipped: {mem_exc}")
+        logger.debug(f"research_memory/wallet log skipped: {mem_exc}")
 
     return {
         "proposal_id": proposal.id,
@@ -1170,6 +1190,11 @@ class AIResearchScheduler:
                         await run_weekly_sunday_backfill(db, force=False, now_dt=now)
                     if cfg.is_running:
                         await self.run_single_cycle_async(db)
+                    # Evaluate DEMO wallet 20-trade auto-retirement
+                    try:
+                        evaluate_wallet_demo_retirement(db)
+                    except Exception as w_exc:
+                        logger.debug(f"Wallet demo retirement check note: {w_exc}")
                     # Once-daily Telegram digest when UTC hour >= configured hour
                     digest_hour = max(0, min(23, int(getattr(cfg, "daily_digest_hour_utc", 21) or 21)))
                     if now.hour >= digest_hour and cfg.last_digest_sent_date_utc != today_str:

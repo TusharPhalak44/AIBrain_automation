@@ -10,6 +10,7 @@ import {
   Plus,
   Trash2,
   ShieldAlert,
+  ShieldCheck,
   BookOpen,
   Grid,
   Sliders,
@@ -65,7 +66,9 @@ export const AIResearchPanel: React.FC<AIResearchPanelProps> = ({ onLifecycleCha
 
   // Editable config state
   const [budget, setBudget] = useState<number>(50);
+  const [dailyTokenBudget, setDailyTokenBudget] = useState<number>(100000);
   const [newSetupBudgetPct, setNewSetupBudgetPct] = useState<number>(30);
+  const [walletEntries, setWalletEntries] = useState<any[]>([]);
   const [autoTest, setAutoTest] = useState<boolean>(true);
   const [allowCrossAsset, setAllowCrossAsset] = useState<boolean>(false);
   const [backfillingKey, setBackfillingKey] = useState<string | null>(null);
@@ -86,7 +89,7 @@ export const AIResearchPanel: React.FC<AIResearchPanelProps> = ({ onLifecycleCha
   ]);
 
   // Sub-panel tabs inside Auto-Research
-  const [viewMode, setViewMode] = useState<"HEATMAP" | "SETUPS" | "QUEUE" | "NOTEBOOK" | "RULES">(
+  const [viewMode, setViewMode] = useState<"HEATMAP" | "SETUPS" | "QUEUE" | "NOTEBOOK" | "WALLET" | "RULES">(
     rulesOnly ? "RULES" : "HEATMAP"
   );
 
@@ -123,17 +126,19 @@ export const AIResearchPanel: React.FC<AIResearchPanelProps> = ({ onLifecycleCha
       return;
     }
     try {
-      const [st, pr, pend, rl, invS] = await Promise.all([
+      const [st, pr, pend, rl, invS, wal] = await Promise.all([
         api.aiResearch.getStatus(),
         api.aiResearch.getProposals({ limit: 50 }),
         // Review queue is fetched on its own so it is never truncated by the notebook's 50-row window.
         api.aiResearch.getProposals({ review_status: "PENDING", limit: 200 }).catch(() => ({ items: [] })),
         api.aiResearch.getRules(false),
         api.aiResearch.getSetups().catch(() => ({ items: [] })),
+        api.aiResearch.getWallet().catch(() => ({ items: [] })),
       ]);
       setStatusData(st);
       if (st) {
         setBudget(Number(st.daily_trial_budget ?? 50));
+        setDailyTokenBudget(Number(st.daily_token_budget ?? 100000));
         setNewSetupBudgetPct(Number(st.new_setup_budget_pct ?? 30));
         setAutoTest(Boolean(st.auto_test_proposals ?? true));
         setAllowCrossAsset(Boolean(st.allow_cross_asset_setups ?? false));
@@ -148,6 +153,7 @@ export const AIResearchPanel: React.FC<AIResearchPanelProps> = ({ onLifecycleCha
       setPendingQueue(Array.isArray(pend?.items) ? pend.items : []);
       setRules(Array.isArray(rl?.items) ? rl.items : []);
       setInventedSetups(Array.isArray(invS?.items) ? invS.items : []);
+      setWalletEntries(Array.isArray(wal?.items) ? wal.items : []);
     } catch (e: any) {
       toast.error("AI Research Load Failed", e?.message || String(e));
     } finally {
@@ -181,6 +187,7 @@ export const AIResearchPanel: React.FC<AIResearchPanelProps> = ({ onLifecycleCha
     try {
       const res = await api.aiResearch.updateConfig({
         daily_trial_budget: budget,
+        daily_token_budget: dailyTokenBudget,
         new_setup_budget_pct: newSetupBudgetPct,
         auto_test_proposals: autoTest,
         allow_cross_asset_setups: allowCrossAsset,
@@ -765,6 +772,20 @@ export const AIResearchPanel: React.FC<AIResearchPanelProps> = ({ onLifecycleCha
               onChange={(e) => setBudget(Math.max(1, Math.min(500, parseInt(e.target.value, 10) || 50)))}
               className="w-16 bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5 text-white font-bold"
             />
+            <label className="text-slate-400 ml-2" title="Daily Gemini token cap (UTC)">
+              Token Cap:
+            </label>
+            <input
+              type="number"
+              min={1000}
+              max={5000000}
+              step={5000}
+              value={dailyTokenBudget}
+              onChange={(e) =>
+                setDailyTokenBudget(Math.max(1000, Math.min(5000000, parseInt(e.target.value, 10) || 100000)))
+              }
+              className="w-24 bg-slate-900 border border-indigo-800/70 rounded px-1.5 py-0.5 text-indigo-200 font-bold"
+            />
             <label
               className="text-slate-400 ml-2"
               title="Percentage of cycles dedicated to inventing NEW Building-Block DSL setups vs tuning existing ones"
@@ -896,8 +917,122 @@ export const AIResearchPanel: React.FC<AIResearchPanelProps> = ({ onLifecycleCha
           <BookOpen className="w-3 h-3" />
           <span>Notebook ({proposals.length})</span>
         </button>
+        <button
+          onClick={() => setViewMode("WALLET")}
+          className={`flex-1 py-1 px-2 rounded flex items-center justify-center gap-1 ${
+            viewMode === "WALLET" ? "bg-emerald-600 text-slate-950" : "text-slate-400 hover:text-white"
+          }`}
+        >
+          <ShieldCheck className="w-3 h-3" />
+          <span>Wallet ({walletEntries.length})</span>
+        </button>
       </div>
       </>)}
+
+      {/* VIEW: STRATEGY WALLET (DEMO auto-enabled at min lot; LIVE strictly manual) */}
+      {viewMode === "WALLET" && (
+        <div className="space-y-2 max-h-[380px] overflow-y-auto pr-1">
+          <div className="flex items-center justify-between text-[10px] font-mono text-slate-400 bg-slate-950/70 border border-slate-800 rounded px-2.5 py-1.5">
+            <span>
+              PASS strategies auto-enable on <b className="text-emerald-300">DEMO (min lot)</b>. Auto-retire after 20 DEMO trades if Exp &lt; 0. <b className="text-amber-300">LIVE stays manual.</b>
+            </span>
+            <button
+              onClick={async () => {
+                try {
+                  const res = await api.aiResearch.evaluateWallet();
+                  toast.info("Wallet Evaluated", `Checked ${res.checked}, auto-retired ${res.retired_count}.`);
+                  await fetchAll();
+                } catch (e: any) {
+                  toast.error("Wallet Eval Failed", e?.message || String(e));
+                }
+              }}
+              className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-cyan-300 font-bold"
+            >
+              Check 20-Trade Retire
+            </button>
+          </div>
+          {walletEntries.length === 0 ? (
+            <div className="text-center text-slate-500 text-xs py-6">
+              Strategy Wallet is empty. Passing Auto-Research trials appear here automatically on DEMO (min lot).
+            </div>
+          ) : (
+            <div className="overflow-x-auto bg-slate-950/75 border border-slate-800 rounded-lg">
+              <table className="w-full text-left font-mono text-[10px]">
+                <thead>
+                  <tr className="text-slate-500 border-b border-slate-800">
+                    <th className="py-1.5 px-2">Strategy</th>
+                    <th className="py-1.5 px-2">Pair / TF</th>
+                    <th className="py-1.5 px-2">BT PF / Exp / DD</th>
+                    <th className="py-1.5 px-2">DEMO Trades / Exp</th>
+                    <th className="py-1.5 px-2">Status</th>
+                    <th className="py-1.5 px-2 text-right">Controls</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/60">
+                  {walletEntries.map((w: any) => (
+                    <tr key={w.id}>
+                      <td className="py-1.5 px-2 font-bold text-slate-100">
+                        {w.name}
+                        <div className="text-[8px] text-slate-500">{w.dsl_hash?.slice(0, 10)} · min-lot</div>
+                      </td>
+                      <td className="py-1.5 px-2 text-cyan-300">
+                        {w.symbol} {w.timeframe}
+                      </td>
+                      <td className="py-1.5 px-2">
+                        PF {Number(w.backtest_pf || 0).toFixed(2)} · {Number(w.backtest_expectancy_r || 0) >= 0 ? "+" : ""}
+                        {Number(w.backtest_expectancy_r || 0).toFixed(2)}R · DD {Number(w.backtest_max_dd_pct || 0).toFixed(1)}% ({w.backtest_trades}t)
+                      </td>
+                      <td className="py-1.5 px-2">
+                        {w.demo_trades}t · {Number(w.demo_expectancy_r || 0) >= 0 ? "+" : ""}
+                        {Number(w.demo_expectancy_r || 0).toFixed(3)}R
+                      </td>
+                      <td className="py-1.5 px-2">
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[9px] font-bold ${
+                            w.status === "DEMO_ACTIVE"
+                              ? "bg-emerald-950/80 text-emerald-300 border border-emerald-700/60"
+                              : w.status === "RETIRED"
+                              ? "bg-rose-950/80 text-rose-300 border border-rose-700/60"
+                              : "bg-slate-800 text-slate-300"
+                          }`}
+                        >
+                          {w.status}
+                        </span>
+                        <span className="ml-1 text-[8px] text-amber-300">LIVE:MANUAL</span>
+                        {w.retire_reason && <div className="text-[8px] text-rose-300 truncate max-w-[160px]">{w.retire_reason}</div>}
+                      </td>
+                      <td className="py-1.5 px-2 text-right space-x-1">
+                        {w.status !== "RETIRED" && (
+                          <>
+                            <button
+                              onClick={async () => {
+                                await api.aiResearch.toggleWallet(w.id);
+                                await fetchAll();
+                              }}
+                              className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-cyan-200 text-[9px]"
+                            >
+                              {w.demo_enabled ? "Pause DEMO" : "Enable DEMO"}
+                            </button>
+                            <button
+                              onClick={async () => {
+                                await api.aiResearch.retireWallet(w.id);
+                                await fetchAll();
+                              }}
+                              className="px-1.5 py-0.5 rounded bg-rose-950/70 hover:bg-rose-900 border border-rose-700/60 text-rose-200 text-[9px]"
+                            >
+                              Retire
+                            </button>
+                          </>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* VIEW 1B: AI-Invented Setup Families (Building-Block DSL, Keep / Ban -> DONT Rule) */}
       {viewMode === "SETUPS" && (

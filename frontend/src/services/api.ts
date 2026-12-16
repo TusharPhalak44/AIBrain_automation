@@ -735,6 +735,7 @@ export const api = {
     getStatus: () => request<any>("/api/ai-research/status"),
     updateConfig: (payload: {
       daily_trial_budget?: number;
+      daily_token_budget?: number;
       new_setup_budget_pct?: number;
       auto_test_proposals?: boolean;
       allow_cross_asset_setups?: boolean;
@@ -862,6 +863,15 @@ export const api = {
         method: "POST",
         body: JSON.stringify({ force }),
       }),
+    getWallet: () => request<any>("/api/ai-research/wallet"),
+    toggleWallet: (walletId: number) =>
+      request<any>(`/api/ai-research/wallet/${walletId}/toggle`, { method: "POST" }),
+    retireWallet: (walletId: number, reason = "Manually retired") =>
+      request<any>(`/api/ai-research/wallet/${walletId}/retire?reason=${encodeURIComponent(reason)}`, {
+        method: "POST",
+      }),
+    evaluateWallet: () =>
+      request<any>("/api/ai-research/wallet/evaluate", { method: "POST" }),
   },
 
   data: {
