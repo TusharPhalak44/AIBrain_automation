@@ -456,6 +456,71 @@ def _sessions_conflict(prop_sessions: List[str], rule_session: str) -> bool:
     return any(_session_conflicts_with_dont_rule(ps, rule_session) for ps in prop_sessions)
 
 
+def format_dont_rules_hard_constraints(
+    rules: List[OperatorRule],
+    target_symbol: str,
+    target_setup: Optional[str] = None,
+    *,
+    max_chars: int = 700,
+) -> str:
+    """Format active DONT rules relevant to `target_symbol` as compact hard-constraint lines for Gemini."""
+    nsym = _norm_symbol(target_symbol)
+    nsetup = _norm_scope(target_setup) if target_setup else "ALL"
+    lines: List[str] = []
+    for r in rules:
+        if not getattr(r, "active", True) or str(getattr(r, "rule_type", "")).upper() != "DONT":
+            continue
+        rp = _norm_symbol(getattr(r, "scope_pair", "ALL"))
+        rs = _norm_scope(getattr(r, "scope_setup", "ALL"))
+        rsess = _norm_scope(getattr(r, "scope_session", "ALL"))
+        if rp != "ALL" and rp != nsym:
+            continue
+        if target_setup and rs != "ALL" and rs != nsetup and rs not in nsetup:
+            continue
+        lines.append(f"- DO NOT USE pair={rp} setup={rs} session={rsess}: {str(r.rule_text or '')[:80]}")
+    if not lines:
+        return "- None for this symbol."
+    out = "\n".join(lines)
+    return out[:max_chars]
+
+
+def _repair_spec_locally_against_dont_rules(
+    spec: CombinationSpec,
+    dont_rules: List[OperatorRule],
+    *,
+    custom_python_code: Optional[str] = None,
+) -> Tuple[CombinationSpec, bool, Optional[str]]:
+    """Attempt one deterministic local repair (session/HTF/trail) so a valid LLM idea isn't wasted on a DONT conflict."""
+    blocked, reason, _ = evaluate_operator_dont_rules(spec, dont_rules, custom_python_code=custom_python_code)
+    if not blocked:
+        return spec, False, None
+
+    # Try narrowing session_window first (most common avoidable conflict: ALL vs banned LONDON/ASIA)
+    for alt_sess in ("LONDON", "NY", "LONDON_NY_OVERLAP", "ASIA"):
+        if alt_sess == spec.session_window:
+            continue
+        cand = CombinationSpec(
+            strategy_id=spec.strategy_id,
+            strategy_params=dict(spec.strategy_params),
+            symbol=spec.symbol,
+            signal_tf=spec.signal_tf,
+            trigger_tf=spec.trigger_tf,
+            htf_filter=spec.htf_filter,
+            session_window=alt_sess,
+            days_of_week=list(spec.days_of_week),
+            news_filter=dict(spec.news_filter),
+            entry_rule=dict(spec.entry_rule),
+            sl_rule=dict(spec.sl_rule),
+            tp_rule=dict(spec.tp_rule),
+            exit_profile=dict(spec.exit_profile),
+            regime_filter=dict(spec.regime_filter),
+        )
+        b2, _, _ = evaluate_operator_dont_rules(cand, dont_rules, custom_python_code=custom_python_code)
+        if not b2:
+            return cand, False, None
+    return spec, True, reason
+
+
 def evaluate_operator_dont_rules(
     spec: CombinationSpec,
     rules: List[OperatorRule],
@@ -1246,6 +1311,7 @@ class StrategyGenerator:
         context: Dict[str, Any],
         parent_proposal: Optional[AIStrategyProposal] = None,
         existing_hashes_count: int = 0,
+        dont_rules: Optional[List[OperatorRule]] = None,
     ) -> str:
         strat = get_strategy(target_setup)
         schema_json = json.dumps(strat.params_schema, indent=2, sort_keys=True)
@@ -1256,6 +1322,9 @@ class StrategyGenerator:
                 f"Spec: {parent_proposal.spec_json}\n"
                 f"Rationale: {parent_proposal.rationale}\n"
             )
+        dont_block = format_dont_rules_hard_constraints(
+            dont_rules or [], target_symbol=target_symbol, target_setup=target_setup
+        )
 
         return (
             "You are a quantitative trading researcher proposing ONE concrete strategy specification "
@@ -1265,8 +1334,8 @@ class StrategyGenerator:
             f"PRIOR TESTED SPECS COUNT: {existing_hashes_count}\n"
             f"STRATEGY PARAMS SCHEMA for {target_setup}:\n{schema_json}\n"
             f"{parent_block}\n"
-            "HARD CONSTRAINTS:\n"
-            "- NEVER violate any active operator DONT rule below.\n"
+            "HARD CONSTRAINTS (NEVER VIOLATE — VIOLATIONS ARE IMMEDIATELY REJECTED):\n"
+            f"{dont_block}\n"
             "- Honor active operator DO rules and learn from prior operator rejections and failed runs.\n"
             "- Propose parameters over the existing Strategy protocol (do NOT invent live execution code).\n"
             "- Valid htf_filter: NONE | H1 | H4 | CONSENSUS.\n"
@@ -1589,6 +1658,7 @@ class StrategyGenerator:
                 context=context,
                 parent_proposal=parent_proposal,
                 existing_hashes_count=len(existing_specs),
+                dont_rules=dont_rules,
             )
             self._last_llm_model_used = None
             llm_spec = self._call_llm(db, prompt, symbol=target_symbol, call_purpose="AI_STRATEGY_GEN")
@@ -1619,8 +1689,8 @@ class StrategyGenerator:
             fallback_tf=target_tf,
         )
 
-        # 1. Pre-test operator DONT rule filter (ZERO trials consumed if blocked!)
-        blocked, block_reason, _ = evaluate_operator_dont_rules(
+        # 1. Pre-test operator DONT rule filter with local deterministic repair before rejecting (ZERO retries, ZERO trials!)
+        spec, blocked, block_reason = _repair_spec_locally_against_dont_rules(
             spec, dont_rules, custom_python_code=custom_code
         )
         status = "PROPOSED"
@@ -1674,6 +1744,7 @@ class StrategyGenerator:
         target_tf: str,
         context: Dict[str, Any],
         existing_setups: List[AIInventedSetup],
+        dont_rules: Optional[List[OperatorRule]] = None,
     ) -> str:
         existing_summary = [
             {
@@ -1685,6 +1756,9 @@ class StrategyGenerator:
             }
             for s in existing_setups[:20]
         ]
+        dont_block = format_dont_rules_hard_constraints(
+            dont_rules or [], target_symbol=target_symbol, target_setup=None
+        )
         ctx_compact = json.dumps(
             {
                 "leaderboard": context.get("leaderboard", [])[:5],
@@ -1699,7 +1773,8 @@ class StrategyGenerator:
             "STRICT RULES:\n"
             "1. Return ONE valid JSON object ONLY matching the Building-Block DSL schema below (ZERO free code!).\n"
             "2. Every block is strictly causal (past closed bars only). Do NOT include any code/script fields.\n"
-            "3. Respect all active operator DONT rules and NEVER duplicate or repeat BANNED setup logic.\n"
+            "3. Respect all active operator DONT rules below and NEVER duplicate or repeat BANNED setup logic:\n"
+            f"{dont_block}\n"
             "4. Target ≥100 trades over 3 years of real data (avoid stacking too many restrictive filters).\n"
             '5. "mode" must be exactly "SCALP" or "SWING" (not DAY_TRADE, INTRADAY, BREAKOUT, ...).\n\n'
             f"TARGET: symbol={target_symbol}, signal_tf={target_tf}\n\n"
@@ -1824,6 +1899,7 @@ class StrategyGenerator:
                 target_tf=target_tf,
                 context=context,
                 existing_setups=existing_rows,
+                dont_rules=dont_rules,
             )
             self._last_llm_model_used = None
             llm_out = self._call_llm(db, prompt, symbol=target_symbol, call_purpose="AI_NEW_SETUP_INVENTION")

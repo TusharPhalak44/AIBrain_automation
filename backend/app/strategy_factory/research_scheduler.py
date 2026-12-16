@@ -377,6 +377,8 @@ def _cell_is_fully_banned_by_dont_rules(
     dont_rules: List[OperatorRule],
 ) -> bool:
     """Return True if an active DONT rule unconditionally forbids this (symbol, setup_type) across all sessions."""
+    from backend.app.strategy_factory.strategy_generator import _extract_text_constraints
+
     nsym = symbol.strip().upper().rstrip("#")
     nsetup = setup_type.strip().upper()
     for r in dont_rules:
@@ -385,17 +387,33 @@ def _cell_is_fully_banned_by_dont_rules(
         rp = str(r.scope_pair or "ALL").strip().upper().rstrip("#")
         rs = str(r.scope_setup or "ALL").strip().upper()
         rsess = str(r.scope_session or "ALL").strip().upper()
-        if rsess != "ALL":
-            continue
+        scope_block_all = False
+        has_narrow_matcher = False
         if r.matcher_json:
+            try:
+                m = json.loads(r.matcher_json) if isinstance(r.matcher_json, str) else dict(r.matcher_json)
+                if isinstance(m, dict):
+                    if rp == "ALL" and m.get("scope_pair"):
+                        rp = str(m["scope_pair"]).strip().upper().rstrip("#")
+                    if rs == "ALL" and m.get("scope_setup"):
+                        rs = str(m["scope_setup"]).strip().upper()
+                    if rsess == "ALL" and m.get("scope_session"):
+                        rsess = str(m["scope_session"]).strip().upper()
+                    scope_block_all = bool(m.get("scope_block_all") is True)
+                    narrow_keys = {"extracted_constraints", "signal_tf", "trail_mode", "htf_filter", "entry_type", "sl_mode", "min_atr_mult", "max_atr_mult", "forbidden_keywords"}
+                    has_narrow_matcher = any(bool(m.get(k)) for k in narrow_keys)
+            except Exception:
+                pass
+        if rsess != "ALL":
             continue
         pair_match = (rp == "ALL") or (rp == nsym)
         setup_match = (rs == "ALL") or (rs == nsetup)
-        if pair_match and setup_match and (rp != "ALL" or rs != "ALL"):
-            # Only treat as full-cell ban if rule text does not narrow to a single TF/trail/session
-            from backend.app.strategy_factory.strategy_generator import _extract_text_constraints
-            if not _extract_text_constraints(str(r.rule_text or "").lower()):
-                return True
+        if not (pair_match and setup_match and (rp != "ALL" or rs != "ALL")):
+            continue
+        if scope_block_all and not has_narrow_matcher:
+            return True
+        if not r.matcher_json and not _extract_text_constraints(str(r.rule_text or "").lower()):
+            return True
     return False
 
 
