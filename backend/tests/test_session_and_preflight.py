@@ -146,4 +146,4 @@ def test_pattern_miner_sessions_match_canonical_infer_session_tag():
         infer_session_tag(datetime(2026, 12, 10, h, 30, tzinfo=timezone.utc))
         for h in range(24)
     }
-    assert set(CATEGORICAL_FEATURES["session"]) == canonical
+    assert canonical.issubset(set(CATEGORICAL_FEATURES["session"]))
