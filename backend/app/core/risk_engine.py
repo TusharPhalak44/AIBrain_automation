@@ -250,7 +250,7 @@ class RiskEngine:
             return False, f"Net TP2 R:R ratio {rr_tp2:.2f} < minimum required {min_tp2_rr:.2f} for {mode}"
 
         blended_rr = (0.70 * rr_tp1) + (0.30 * rr_tp2)
-        min_blended_rr = 1.50 if mode_u == "SCALP" else 1.65
+        min_blended_rr = 1.20 if mode_u == "SCALP" else 1.50
         if blended_rr < (min_blended_rr - 1e-4):
             return False, f"Blended Expectancy R:R {blended_rr:.2f} < minimum required {min_blended_rr:.2f} for {mode}"
 
