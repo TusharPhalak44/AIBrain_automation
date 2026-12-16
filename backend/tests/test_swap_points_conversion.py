@@ -27,3 +27,27 @@ def test_calculate_swap_one_night_uses_converted_rate():
     cost = eng.calculate_swap(btc, "BUY", 1.0, datetime(2026, 12, 14, 12, tzinfo=timezone.utc),
                               datetime(2026, 12, 15, 12, tzinfo=timezone.utc))
     assert cost == -20.0
+
+
+def test_calculate_trade_friction_uses_passed_symbol_spec():
+    custom = _spec("GOLD#", 2, 0.01, 1.0, -45.0)
+    eng = XMFeeEngine(session=None)
+    # Passing symbol_spec must honor its overridden swap_long instead of re-fetching DB/fallback
+    res = eng.calculate_trade_friction(
+        symbol="GOLD#",
+        direction="BUY",
+        lots=1.0,
+        entry_price=2600.00,
+        exit_price=2601.00,
+        entry_time=datetime(2026, 12, 14, 12, tzinfo=timezone.utc),
+        exit_time=datetime(2026, 12, 15, 12, tzinfo=timezone.utc),
+        bar_spread_points=10,
+        slippage_points=0,
+        commission_per_lot=0.0,
+        symbol_spec=custom,
+    )
+    assert res["swap_cost"] == -45.0
+    assert res["gross_pnl"] == 100.0
+    assert res["spread_cost"] == 10.0
+    assert res["net_pnl"] == 45.0
+

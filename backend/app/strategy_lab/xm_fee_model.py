@@ -183,6 +183,7 @@ class XMFeeEngine:
         slippage_points: Optional[int] = None,
         commission_per_lot: float = 0.0,
         broker_offset_sec: int = 7200,
+        symbol_spec: Optional[SymbolSpec] = None,
     ) -> Dict[str, float]:
         """
         Compute comprehensive fee-adjusted trade accounting:
@@ -193,7 +194,7 @@ class XMFeeEngine:
         - Commission
         - Net Realized PnL
         """
-        spec = self.get_symbol_spec(symbol)
+        spec = symbol_spec if symbol_spec is not None else self.get_symbol_spec(symbol)
         dir_mult = 1.0 if direction.upper() == "BUY" else -1.0
 
         # 1. Gross Price Delta PnL

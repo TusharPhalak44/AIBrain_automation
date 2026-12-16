@@ -391,6 +391,7 @@ def evaluate_combination_window(
                     bar_spread_points=int(round(open_meta["entry_spread_pts"])),
                     slippage_points=int(round(open_meta["entry_slippage_pts"])),
                     commission_per_lot=commission_per_lot,
+                    symbol_spec=spec,
                 )
                 part_slip_cost = (
                     float(open_meta["entry_slippage_pts"]) * spec.tick_value * step.partial_lots
@@ -425,6 +426,7 @@ def evaluate_combination_window(
                     bar_spread_points=int(round(open_meta["entry_spread_pts"])),
                     slippage_points=int(round(open_meta["entry_slippage_pts"])),
                     commission_per_lot=commission_per_lot,
+                    symbol_spec=spec,
                 )
                 # Real total net R (after spread + slippage + swap + commission across ALL legs!)
                 risk_usd_total = (init_risk / spec.tick_size) * spec.tick_value * init_lots if spec.tick_size > 0 else 1.0
