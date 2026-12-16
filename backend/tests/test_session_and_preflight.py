@@ -1,0 +1,116 @@
+"""Unit tests for worker._session_matches, 1-month NO_SIGNALS preflight, and DSL min_bars."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+import numpy as np
+import pandas as pd
+
+from backend.app.strategy_factory.research_memory import build_pair_research_summary, log_research_result
+from backend.app.strategy_factory.search_space import CombinationSpec
+from backend.app.strategy_factory.setup_dsl import DSLStrategyAdapter, SetupDSLSpec
+from backend.app.strategy_factory.worker import _session_matches, preflight_1m_signal_check
+
+
+def test_session_matches_all_canonical_windows_cover_expected_utc_hours():
+    """ASIA, LONDON, NY, and LONDON_NY_OVERLAP must all match real infer_session_tag() hours."""
+    for sw, expected_hour in [
+        ("ASIA", 3),
+        ("LONDON", 8),
+        ("NY", 17),
+        ("LONDON_NY_OVERLAP", 14),
+        ("ALL", 22),
+    ]:
+        dt = datetime(2026, 12, 10, expected_hour, 30, tzinfo=timezone.utc)
+        assert _session_matches(dt, sw) is True, f"{sw} failed to match UTC hour {expected_hour}"
+
+    # Verify non-overlapping exclusions
+    assert _session_matches(datetime(2026, 12, 10, 3, 30, tzinfo=timezone.utc), "LONDON_NY_OVERLAP") is False
+    assert _session_matches(datetime(2026, 12, 10, 14, 30, tzinfo=timezone.utc), "ASIA") is False
+
+
+def _make_45d_ohlcv() -> pd.DataFrame:
+    times = pd.date_range("2026-10-01 00:00:00", periods=45 * 24, freq="1h", tz="UTC")
+    base = 2600.0 + np.cumsum(np.sin(np.arange(len(times)) / 6.0) * 1.5)
+    return pd.DataFrame(
+        {
+            "time": times,
+            "open": base,
+            "high": base + 3.0,
+            "low": base - 3.0,
+            "close": base + 0.5,
+            "tick_volume": 100,
+            "spread": 20,
+        }
+    )
+
+
+class _AlwaysDeadStrategy:
+    id = "dead_test_strat"
+    params_schema = {}
+
+    def signal(self, features, bars, params=None):
+        return None
+
+
+def test_preflight_1m_signal_check_rejects_zero_signal_candidate_with_reason():
+    df = _make_45d_ohlcv()
+    spec = CombinationSpec(
+        strategy_id="dead_test_strat",
+        strategy_params={},
+        symbol="GOLD#",
+        signal_tf="H1",
+        trigger_tf="H1",
+        htf_filter="NONE",
+        session_window="LONDON_NY_OVERLAP",
+    )
+    ok, reason = preflight_1m_signal_check(
+        spec.to_canonical_dict(),
+        df,
+        {},
+        custom_strategy=_AlwaysDeadStrategy(),
+        sample_days=30,
+    )
+    assert ok is False
+    assert reason is not None
+    assert reason.startswith("NO_SIGNALS:")
+    assert "trigger+DSL filters fired 0" in reason
+
+
+def test_pair_research_summary_includes_no_signals_reason(db_session):
+    log_research_result(
+        db_session,
+        pair="GOLD#",
+        family="ai_dsl_dead001",
+        tf="M5",
+        dsl_hash="deadbeef0001",
+        pf=0.0,
+        expectancy=0.0,
+        max_dd=0.0,
+        trades=0,
+        verdict="NO_SIGNALS",
+        fail_reason="NO_SIGNALS: trigger+DSL filters fired 0/1200 bars in 30d; relax thresholds",
+    )
+    summary = build_pair_research_summary(db_session, "GOLD#", limit=5, max_chars=600)
+    assert "NO_SIGNALS" in summary
+    assert "trigger+DSL filters fired 0" in summary
+    assert len(summary) <= 600
+
+
+def test_dsl_adapter_min_bars_scales_with_slow_ema():
+    spec = SetupDSLSpec.model_validate(
+        {
+            "name": "Slow EMA Test",
+            "symbol": "GOLD#",
+            "signal_tf": "M15",
+            "entry_type": "MARKET",
+            "entry_trigger": {"kind": "EMA_CROSS", "fast_ema": 20, "slow_ema": 150},
+            "filters": [],
+            "sl_profile": {"atr_mult": 1.5},
+            "tp_profile": {"tp1_r": 1.5, "tp2_r": 3.0},
+            "session_window": "LONDON",
+        }
+    )
+    adapter = DSLStrategyAdapter(spec)
+    assert adapter.min_bars >= 170

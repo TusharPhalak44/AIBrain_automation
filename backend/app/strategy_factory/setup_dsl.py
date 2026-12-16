@@ -762,6 +762,14 @@ class DSLStrategyAdapter:
         self.spec = spec
         self.logic_hash = logic_hash or compute_dsl_logic_hash(spec)
         self.id = make_dsl_family_id(self.logic_hash)
+        # Ensure worker passes enough closed bars for slow EMAs / long lookbacks
+        _max_p = 50
+        for _blk in [spec.entry_trigger.model_dump(), *[f.model_dump() for f in spec.filters]]:
+            for _k in ("slow_ema", "ema_period", "lookback", "period", "bb_period", "kc_period", "atr_period", "adx_period"):
+                _v = _blk.get(_k)
+                if isinstance(_v, (int, float)) and int(_v) > _max_p:
+                    _max_p = int(_v)
+        self.min_bars = max(65, _max_p + 20)
         # Expose bounded tunable parameters for subsequent 70% tuning cycles on KEPT families
         self.params_schema: Dict[str, Dict[str, Any]] = {
             "atr_sl_mult": {

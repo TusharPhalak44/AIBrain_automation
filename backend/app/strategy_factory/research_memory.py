@@ -76,7 +76,8 @@ def build_pair_research_summary(
     lines = [f"Last {len(rows)} trials for {pair}:"]
     total_len = len(lines[0])
     for r in rows:
-        reason = f" ({r.fail_reason[:28]})" if r.fail_reason else ""
+        reason_cap = 64 if str(r.verdict or "").upper() == "NO_SIGNALS" else 28
+        reason = f" ({r.fail_reason[:reason_cap]})" if r.fail_reason else ""
         fam = str(r.family or "")[:20]
         h8 = str(r.dsl_hash or "")[:8]
         line = (

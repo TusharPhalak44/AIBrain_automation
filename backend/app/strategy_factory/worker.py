@@ -52,13 +52,13 @@ def _session_matches(dt_utc: datetime, session_window: str) -> bool:
         return True
     tag = infer_session_tag(dt_utc).upper()
     if sw == "ASIA":
-        return tag in ("ASIA", "ASIAN")
+        return tag in ("ASIA", "ASIAN", "ASIAN_RANGE")
     if sw == "LONDON":
-        return tag in ("LONDON", "LONDON_OPEN", "LONDON_NY_OVERLAP")
+        return tag in ("LONDON", "LONDON_OPEN", "NY_OVERLAP", "LONDON_NY_OVERLAP")
     if sw == "NY":
-        return tag in ("NEW_YORK", "NY", "LONDON_NY_OVERLAP")
+        return tag in ("NEW_YORK", "NY", "NY_OVERLAP", "NY_AFTERNOON", "LONDON_NY_OVERLAP")
     if sw == "LONDON_NY_OVERLAP":
-        return tag == "LONDON_NY_OVERLAP"
+        return tag in ("LONDON_NY_OVERLAP", "NY_OVERLAP")
     # Custom HH:MM-HH:MM UTC window
     if "-" in sw and ":" in sw:
         try:
@@ -269,7 +269,11 @@ def evaluate_combination_window(
     pending_plan: Optional[Dict[str, Any]] = None
     pending_age: int = 0
 
-    lookback_win = max(65, int(strat_params.get("slow_ema", 50)) + 15)
+    lookback_win = max(
+        65,
+        int(strat_params.get("slow_ema", 50)) + 15,
+        int(getattr(strategy, "min_bars", 0) or 0),
+    )
     warmup_start = 25
 
     for i in range(warmup_start, n_bars):
@@ -506,6 +510,10 @@ def evaluate_combination_window(
         ema_gap_atr = abs(float(ema_fast_s[i]) - float(ema_slow_s[i])) / max(1e-9, cur_atr)
         cur_regime = "TREND" if ema_gap_atr >= 0.75 else "RANGE"
         req_regime = str(regime_cfg.get("regime", "ANY")).upper()
+        if req_regime == "TRENDING":
+            req_regime = "TREND"
+        elif req_regime == "RANGING":
+            req_regime = "RANGE"
         if req_regime in ("TREND", "RANGE") and cur_regime != req_regime:
             continue
 
@@ -595,3 +603,152 @@ def run_parallel_evaluations(
     n_procs = min(workers, len(tasks))
     with ctx.Pool(processes=n_procs) as pool:
         return list(pool.map(_worker_task_entrypoint, tasks))
+
+
+def preflight_1m_signal_check(
+    combo_dict: Dict[str, Any],
+    dev_df: pd.DataFrame,
+    htf_dfs: Optional[Dict[str, pd.DataFrame]] = None,
+    *,
+    custom_strategy: Optional[Any] = None,
+    sample_days: int = 30,
+) -> Tuple[bool, Optional[str]]:
+    """Fast 1-month sample check before full 3y factory backtest.
+
+    Returns `(True, None)` if the candidate produces >=1 trade on the trailing `sample_days`
+    of `dev_df` (development data only; never touches holdout), or `(False, reason)` with a
+    concise diagnostic explaining which gate/condition killed all signals.
+    """
+    if dev_df is None or len(dev_df) < 60:
+        return True, None
+    time_col = "time" if "time" in dev_df.columns else "timestamp"
+    if time_col not in dev_df.columns:
+        return True, None
+
+    ts = pd.to_datetime(dev_df[time_col], utc=True)
+    last_ts = ts.iloc[-1]
+    first_ts = ts.iloc[0]
+    span_days = (last_ts - first_ts).total_seconds() / 86400.0
+    if span_days < float(sample_days) + 5.0:
+        return True, None
+
+    eval_start = last_ts - pd.Timedelta(days=int(sample_days))
+    # Include up to 300 warmup bars prior to eval_start
+    eval_idx = int(ts.searchsorted(eval_start))
+    slice_start = max(0, eval_idx - 300)
+    sample_df = dev_df.iloc[slice_start:].reset_index(drop=True)
+
+    res = evaluate_combination_window(
+        combo_dict=combo_dict,
+        df=sample_df,
+        htf_dfs=htf_dfs,
+        eval_start_utc=eval_start.to_pydatetime(),
+        custom_strategy=custom_strategy,
+    )
+    if len(res.get("trades") or []) > 0:
+        return True, None
+
+    # Diagnose which condition killed every signal on the 1-month sample
+    symbol = str(combo_dict["symbol"])
+    signal_tf = str(combo_dict.get("signal_tf") or "M15").upper()
+    session_window = str(combo_dict.get("session_window") or "ALL").upper()
+    htf_filter = str(combo_dict.get("htf_filter") or "NONE").upper()
+    days_allowed = set(int(d) for d in (combo_dict.get("day_of_week_filter") or [0, 1, 2, 3, 4]))
+    regime_cfg = dict(combo_dict.get("regime_filter") or {})
+    strat_params = dict(combo_dict.get("strategy_params") or {})
+
+    strategy = custom_strategy
+    if strategy is None:
+        strategy = get_strategy(str(combo_dict["strategy_id"]))
+
+    s_ts = pd.to_datetime(sample_df[time_col], utc=True)
+    bar_dts = [_to_utc_dt(x) for x in s_ts]
+    n_bars = len(sample_df)
+    closes = sample_df["close"].astype(float)
+    atr_s = calc_atr(sample_df, 14).fillna(0.0).to_numpy(dtype=float)
+    ema_fast_s = calc_ema(closes, 20).fillna(closes).to_numpy(dtype=float)
+    ema_slow_s = calc_ema(closes, 50).fillna(closes).to_numpy(dtype=float)
+    atr_pct_s = pd.Series(atr_s).rolling(100, min_periods=20).rank(pct=True).fillna(0.5).to_numpy(dtype=float) * 100.0
+    times_ns = s_ts.astype("int64").to_numpy()
+    tf_min = _TF_MINUTES.get(signal_tf, 15)
+    htf_bias_arr = _precompute_htf_bias_array(times_ns, tf_min, htf_dfs or {}, htf_filter)
+    lookback_win = max(
+        65,
+        int(strat_params.get("slow_ema", 50)) + 15,
+        int(getattr(strategy, "min_bars", 0) or 0) if strategy is not None else 0,
+    )
+
+    eval_dt = eval_start.to_pydatetime()
+    n_eval = 0
+    n_sess = 0
+    n_regime = 0
+    n_sig = 0
+    n_htf = 0
+
+    req_regime = str(regime_cfg.get("regime", "ANY")).upper()
+    if req_regime == "TRENDING":
+        req_regime = "TREND"
+    elif req_regime == "RANGING":
+        req_regime = "RANGE"
+    vmin = float(regime_cfg.get("vol_pct_min", 0.0))
+    vmax = float(regime_cfg.get("vol_pct_max", 100.0))
+
+    for i in range(25, n_bars - 1):
+        bdt = bar_dts[i]
+        if bdt < eval_dt:
+            continue
+        n_eval += 1
+        if bdt.weekday() not in days_allowed:
+            continue
+        if not _session_matches(bdt, session_window):
+            continue
+        n_sess += 1
+
+        vp = float(atr_pct_s[i])
+        if vp < vmin or vp > vmax:
+            continue
+        cur_atr = float(atr_s[i])
+        cur_reg = "TREND" if (abs(float(ema_fast_s[i]) - float(ema_slow_s[i])) / max(1e-9, cur_atr)) >= 0.75 else "RANGE"
+        if req_regime in ("TREND", "RANGE") and cur_reg != req_regime:
+            continue
+        n_regime += 1
+
+        if strategy is None:
+            continue
+        closed_window = sample_df.iloc[max(0, i - lookback_win) : i + 1]
+        htf_bias = htf_bias_arr[i]
+        feats = {
+            "symbol": symbol,
+            "m15_atr_14": cur_atr,
+            "atr_14_by_tf": {signal_tf: cur_atr},
+            "atr_percentile_100": vp,
+            "regime": cur_reg,
+            "htf_bias_consensus": htf_bias,
+            "session_tag": infer_session_tag(bdt),
+            "day_of_week": bdt.weekday(),
+            "spread_points": 20.0,
+        }
+        sig = strategy.signal(feats, {signal_tf: closed_window}, strat_params)
+        if sig is None:
+            continue
+        n_sig += 1
+
+        if htf_filter != "NONE" and htf_bias != "NEUTRAL":
+            if sig.direction.upper() == "BUY" and htf_bias == "BEARISH":
+                continue
+            if sig.direction.upper() == "SELL" and htf_bias == "BULLISH":
+                continue
+        n_htf += 1
+
+    if n_sess == 0:
+        reason = f"NO_SIGNALS: session={session_window} matched 0/{n_eval} bars in {sample_days}d"
+    elif n_regime == 0:
+        reason = f"NO_SIGNALS: regime={req_regime} vol=[{vmin:.0f},{vmax:.0f}] matched 0/{n_sess} bars in {sample_days}d"
+    elif n_sig == 0:
+        reason = f"NO_SIGNALS: trigger+DSL filters fired 0/{n_regime} bars in {sample_days}d; relax thresholds"
+    elif n_htf == 0:
+        reason = f"NO_SIGNALS: htf_filter={htf_filter} blocked all {n_sig} signals in {sample_days}d"
+    else:
+        reason = f"NO_SIGNALS: {n_htf} signals in {sample_days}d rejected by SL/TP geometry or limit fill"
+    return False, reason
+

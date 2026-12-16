@@ -1030,6 +1030,55 @@ def execute_proposal_in_factory(
     proposal.updated_at_utc = now_utc()
     db.commit()
 
+    # Fast 1-month sample preflight on development data (never touches holdout):
+    # reject 0-signal DSL/candidates as NO_SIGNALS before running full 3y IS + WF backtest.
+    from backend.app.strategy_factory.worker import preflight_1m_signal_check
+
+    try:
+        _dev_df, _dev_htf = vault.development.get_dev_df()
+        _pf_ok, _pf_reason = preflight_1m_signal_check(
+            spec.to_canonical_dict(),
+            _dev_df,
+            _dev_htf,
+            custom_strategy=custom_strategies.get(spec.strategy_id),
+            sample_days=30,
+        )
+    except Exception as _pf_exc:
+        logger.debug(f"preflight_1m_signal_check skipped: {_pf_exc}")
+        _pf_ok, _pf_reason = True, None
+
+    if not _pf_ok:
+        ns_reason = _pf_reason or "NO_SIGNALS: 0 trades on 30d sample"
+        proposal.status = "NO_SIGNALS"
+        proposal.filter_reason = ns_reason
+        proposal.operator_review_status = "AUTO_EXPIRED"
+        proposal.operator_review_reason = ns_reason
+        proposal.updated_at_utc = now_utc()
+        db.commit()
+        try:
+            log_research_result(
+                db,
+                pair=spec.symbol,
+                family=spec.strategy_id,
+                tf=spec.signal_tf,
+                dsl_hash=dsl_hash_key,
+                pf=0.0,
+                expectancy=0.0,
+                max_dd=0.0,
+                trades=0,
+                verdict="NO_SIGNALS",
+                fail_reason=ns_reason,
+            )
+        except Exception as mem_exc:
+            logger.debug(f"research_memory NO_SIGNALS log skipped: {mem_exc}")
+        return {
+            "proposal_id": proposal.id,
+            "status": "NO_SIGNALS",
+            "reason": ns_reason,
+            "trials_consumed": 0,
+            "passed": False,
+        }
+
     cfg = factory_config or FactoryValidationConfig(
         optuna_trials_per_top=0,
         optuna_top_k=0,
