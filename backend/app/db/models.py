@@ -1407,6 +1407,7 @@ class AIResearchConfig(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False, default=1)
     is_running: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     daily_trial_budget: Mapped[int] = mapped_column(Integer, default=50, nullable=False)
+    daily_token_budget: Mapped[int] = mapped_column(Integer, default=100000, nullable=False)
     new_setup_budget_pct: Mapped[int] = mapped_column(Integer, default=30, nullable=False)
     auto_test_proposals: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     allow_cross_asset_setups: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)

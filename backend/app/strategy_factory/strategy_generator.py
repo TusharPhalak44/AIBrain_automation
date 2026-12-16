@@ -1299,6 +1299,12 @@ def classify_llm_api_exception(exc: Exception) -> str:
     return "LLM_API_ERROR"
 
 
+MAX_RESEARCH_PROMPT_CHARS = 3500
+MAX_RESEARCH_OUTPUT_TOKENS = 1500
+_LLM_PROMPT_CACHE: Dict[str, Dict[str, Any]] = {}
+_LLM_PROMPT_CACHE_MAX = 256
+
+
 class StrategyGenerator:
     """Proposes next research specs over the existing Strategy protocol using context & operator rules."""
 
@@ -1319,53 +1325,39 @@ class StrategyGenerator:
         pair_summary: str = "",
     ) -> str:
         strat = get_strategy(target_setup)
-        schema_json = json.dumps(strat.params_schema, indent=2, sort_keys=True)
+        schema_json = json.dumps(strat.params_schema, separators=(",", ":"), sort_keys=True)[:650]
         parent_block = ""
         if parent_proposal is not None:
             parent_block = (
-                f"\nPARENT PROPOSAL TO ITERATE FROM (#{parent_proposal.id}):\n"
-                f"Spec: {parent_proposal.spec_json}\n"
-                f"Rationale: {parent_proposal.rationale}\n"
+                f"PARENT #{parent_proposal.id}: {str(parent_proposal.spec_json or '')[:260]}\n"
             )
         dont_block = format_dont_rules_hard_constraints(
-            dont_rules or [], target_symbol=target_symbol, target_setup=target_setup
+            dont_rules or [], target_symbol=target_symbol, target_setup=target_setup, max_chars=450
         )
-        summary_block = f"\nPAIR RESEARCH MEMORY (<=600 chars):\n{pair_summary[:600]}\n" if pair_summary else ""
+        summary_block = f"MEMORY:\n{pair_summary[:600]}\n" if pair_summary else ""
+        top_lb = json.dumps(context.get("leaderboard", [])[:2], separators=(",", ":"), default=str)[:300]
 
-        return (
-            "You are a quantitative trading researcher proposing ONE concrete strategy specification "
-            "for the AIBrain Phase 4 Strategy Factory.\n"
-            "Return STRICT RAW JSON ONLY (no markdown fences) matching the schema below.\n\n"
-            f"TARGET CELL: symbol={target_symbol}, strategy_id={target_setup}, signal_tf={target_tf}\n"
-            f"PRIOR TESTED SPECS COUNT: {existing_hashes_count}\n"
-            f"STRATEGY PARAMS SCHEMA for {target_setup}:\n{schema_json}\n"
+        prompt = (
+            "Quant researcher: return STRICT RAW JSON ONLY (no fences) for ONE strategy spec.\n"
+            f"TARGET: symbol={target_symbol} strategy_id={target_setup} signal_tf={target_tf} prior={existing_hashes_count}\n"
+            f"PARAMS_SCHEMA: {schema_json}\n"
             f"{parent_block}"
-            f"{summary_block}\n"
-            "HARD CONSTRAINTS (NEVER VIOLATE — VIOLATIONS ARE IMMEDIATELY REJECTED):\n"
+            f"{summary_block}"
+            f"TOP_PASSING: {top_lb}\n"
+            "HARD_DONT_RULES (NEVER VIOLATE):\n"
             f"{dont_block}\n"
-            "- Honor active operator DO rules and learn from prior operator rejections and failed runs.\n"
-            "- Propose parameters over the existing Strategy protocol (do NOT invent live execution code).\n"
-            "- Valid htf_filter: NONE | H1 | H4 | CONSENSUS.\n"
-            "- Valid session_window: ALL | ASIA | LONDON | NY | LONDON_NY_OVERLAP.\n"
-            "- Valid exit_profile.trail_mode: NONE | ATR_CHANDELIER | SWING_PIVOT | HWM_TIERS | PARABOLIC_STEP.\n\n"
-            f"CONTEXT JSON:\n{json.dumps(context, default=str)[:4500]}\n\n"
-            "OUTPUT JSON FORMAT:\n"
-            "{\n"
-            f'  "symbol": "{target_symbol}",\n'
-            f'  "signal_tf": "{target_tf}",\n'
-            f'  "trigger_tf": "{target_tf}",\n'
-            f'  "strategy_id": "{target_setup}",\n'
-            '  "strategy_params": {},\n'
-            '  "htf_filter": "H1",\n'
-            '  "session_window": "LONDON",\n'
-            '  "entry_rule": {"entry_type": "MARKET", "max_entry_drift_atr": 0.15, "limit_ttl_bars": 12},\n'
-            '  "sl_rule": {"sl_mode": "ATR_MULT", "atr_tf": "M15", "atr_mult": 1.5, "sl_buffer_atr": 0.20},\n'
-            '  "tp_rule": {"tp_mode": "FIXED_R", "tp1_r": 1.5, "tp2_r": 2.5, "partial_pct_at_tp1": 70},\n'
-            '  "exit_profile": {"trail_mode": "HWM_TIERS", "be_trigger_r": 0.60, "be_offset_r": 0.05, "partial_pct_at_tp1": 70, "time_stop_bars": 0, "weekend_triple_swap_exit": true},\n'
-            '  "regime_filter": {"regime": "ANY", "vol_pct_min": 0.0, "vol_pct_max": 100.0},\n'
-            '  "rationale": "Concise hypothesis explaining why this combination addresses prior failures or coverage gaps."\n'
-            "}\n"
+            "VALID: htf_filter=NONE|H1|H4|CONSENSUS; session_window=ALL|ASIA|LONDON|NY|LONDON_NY_OVERLAP; "
+            "trail_mode=NONE|ATR_CHANDELIER|SWING_PIVOT|HWM_TIERS|PARABOLIC_STEP.\n"
+            "JSON_FORMAT:\n"
+            f'{{"symbol":"{target_symbol}","signal_tf":"{target_tf}","trigger_tf":"{target_tf}","strategy_id":"{target_setup}",'
+            '"strategy_params":{},"htf_filter":"H1","session_window":"LONDON",'
+            '"entry_rule":{"entry_type":"MARKET","max_entry_drift_atr":0.15,"limit_ttl_bars":12},'
+            '"sl_rule":{"sl_mode":"ATR_MULT","atr_tf":"M15","atr_mult":1.5,"sl_buffer_atr":0.2},'
+            '"tp_rule":{"tp_mode":"FIXED_R","tp1_r":1.5,"tp2_r":2.5,"partial_pct_at_tp1":70},'
+            '"exit_profile":{"trail_mode":"HWM_TIERS","be_trigger_r":0.6,"be_offset_r":0.05,"partial_pct_at_tp1":70,"time_stop_bars":0,"weekend_triple_swap_exit":true},'
+            '"regime_filter":{"regime":"ANY","vol_pct_min":0,"vol_pct_max":100},"rationale":"brief hypothesis"}'
         )
+        return prompt[:MAX_RESEARCH_PROMPT_CHARS]
 
     def _call_llm(
         self,
@@ -1375,13 +1367,19 @@ class StrategyGenerator:
         symbol: str = "GLOBAL",
         call_purpose: str = "AI_STRATEGY_GEN",
     ) -> Optional[Dict[str, Any]]:
-        """Invoke `LLM_REASONING_MODEL` with hard timeout, strict JSON parsing, and daily token/cost logging.
+        """Invoke `LLM_REASONING_MODEL` with prompt-hash cache, hard timeout, strict JSON parsing, and daily token logging.
 
         Returns `None` ONLY when `use_llm=False` or no API key is configured.
         Raises `LLMProposalError` on timeout, API exception, empty body, or invalid JSON (zero tight retries).
         """
         if not self.use_llm:
             return None
+
+        prompt_hash = hashlib.sha256(f"{call_purpose}:{prompt}".encode("utf-8")).hexdigest()
+        cached = _LLM_PROMPT_CACHE.get(prompt_hash)
+        if cached is not None:
+            self._last_llm_model_used = f"{cached.get('_cached_model', 'gemini')}:cached"
+            return json.loads(json.dumps(cached["payload"]))
 
         from backend.app.ai_brain.gemini_supervisor import gemini_supervisor
         from backend.app.ai_brain.usage_tracker import record_gemini_usage
@@ -1399,7 +1397,7 @@ class StrategyGenerator:
         gen_cfg = genai_types.GenerateContentConfig(
             response_mime_type="application/json",
             temperature=0.35,
-            max_output_tokens=2560,
+            max_output_tokens=MAX_RESEARCH_OUTPUT_TOKENS,
             thinking_config=genai_types.ThinkingConfig(thinking_budget=256),
         )
 
@@ -1485,7 +1483,10 @@ class StrategyGenerator:
                 model_id=reasoning_model,
                 error_class="LLM_INVALID_JSON",
             )
-        return parsed
+        if len(_LLM_PROMPT_CACHE) >= _LLM_PROMPT_CACHE_MAX:
+            _LLM_PROMPT_CACHE.pop(next(iter(_LLM_PROMPT_CACHE)))
+        _LLM_PROMPT_CACHE[prompt_hash] = {"payload": parsed, "_cached_model": reasoning_model}
+        return json.loads(json.dumps(parsed))
 
     def _deterministic_propose(
         self,
@@ -1760,61 +1761,31 @@ class StrategyGenerator:
         dont_rules: Optional[List[OperatorRule]] = None,
         pair_summary: str = "",
     ) -> str:
-        existing_summary = [
-            {
-                "family_id": s.family_id,
-                "name": s.name,
-                "symbol": s.symbol_scope,
-                "status": s.status,
-                "logic": s.plain_english_logic[:180],
-            }
-            for s in existing_setups[:20]
-        ]
+        existing_names = [f"{s.name[:24]}({s.status})" for s in existing_setups[:8]]
         dont_block = format_dont_rules_hard_constraints(
-            dont_rules or [], target_symbol=target_symbol, target_setup=None
+            dont_rules or [], target_symbol=target_symbol, target_setup=None, max_chars=360
         )
-        summary_block = f"PAIR RESEARCH MEMORY:\n{pair_summary[:600]}\n\n" if pair_summary else ""
-        ctx_compact = json.dumps(
-            {
-                "leaderboard": context.get("leaderboard", [])[:5],
-                "failed_runs": context.get("failed_runs", [])[:6],
-                "operator_rules": context.get("operator_rules", [])[:12],
-                "existing_invented_setups": existing_summary,
-            },
-            default=str,
-        )[:4500]
-        return (
-            "You are a quantitative strategy researcher inventing a GENUINELY NEW trading setup family.\n"
-            "STRICT RULES:\n"
-            "1. Return ONE valid JSON object ONLY matching the Building-Block DSL schema below (ZERO free code!).\n"
-            "2. Every block is strictly causal (past closed bars only). Do NOT include any code/script fields.\n"
-            "3. Respect all active operator DONT rules below and NEVER duplicate or repeat BANNED setup logic:\n"
-            f"{dont_block}\n"
-            "4. Target ≥100 trades over 3 years of real data (avoid stacking too many restrictive filters).\n"
-            '5. "mode" must be exactly "SCALP" or "SWING" (not DAY_TRADE, INTRADAY, BREAKOUT, ...).\n\n'
-            f"TARGET: symbol={target_symbol}, signal_tf={target_tf}\n\n"
+        summary_block = f"MEMORY:\n{pair_summary[:600]}\n" if pair_summary else ""
+        catalog_txt = build_dsl_catalog_prompt_text()
+        existing_line = f"EXISTING: {', '.join(existing_names)}\n" if existing_names else ""
+        prompt = (
+            "Quant researcher: invent ONE causal Building-Block DSL setup. STRICT RAW JSON ONLY (no code/fences).\n"
+            f"TARGET: symbol={target_symbol} signal_tf={target_tf}; mode=SCALP|SWING; aim for high trade frequency.\n"
+            f"HARD_DONT_RULES:\n{dont_block}\n"
             f"{summary_block}"
-            f"{build_dsl_catalog_prompt_text()}\n"
-            f"RESEARCH CONTEXT:\n{ctx_compact}\n\n"
-            "REQUIRED JSON OUTPUT FORMAT:\n"
-            "{\n"
-            '  "name": "Short descriptive setup family name",\n'
-            f'  "symbol": "{target_symbol}",\n'
-            f'  "signal_tf": "{target_tf}",\n'
-            '  "htf_filter": "H4",\n'
-            '  "session_window": "LONDON",\n'
-            '  "entry_type": "MARKET",\n'
-            '  "mode": "SCALP",\n'
-            '  "entry_trigger": {"kind": "SWEEP_RECLAIM", "lookback": 20, "wick_ratio_min": 0.40},\n'
-            '  "filters": [{"kind": "ADX_MIN", "period": 14, "min_adx": 18}],\n'
-            '  "sl_profile": {"sl_mode": "ATR_MULT", "atr_period": 14, "atr_mult": 1.5},\n'
-            '  "tp_profile": {"tp_mode": "FIXED_R", "tp1_r": 1.5, "tp2_r": 2.8, "partial_pct_at_tp1": 50},\n'
-            '  "exit_profile": {"trail_mode": "ATR_CHANDELIER", "be_trigger_r": 0.80, "be_offset_r": 0.05, "chandelier_atr_mult": 2.2, "time_stop_bars": 0, "weekend_triple_swap_exit": true},\n'
-            '  "rationale": "Why this new building-block combination should capture edge on this pair."\n'
-            "}\n"
-            "(Example uses session_window=LONDON, so it has NO SESSION_FILTER. To allow several sessions instead,\n"
-            ' set "session_window": "ALL" and add {"kind": "SESSION_FILTER", "allowed_sessions": [...]} to filters.)\n'
+            f"{existing_line}"
+            f"{catalog_txt}\n"
+            "OUTPUT_JSON:\n"
+            f'{{"name":"Short name","symbol":"{target_symbol}","signal_tf":"{target_tf}","htf_filter":"H4",'
+            '"session_window":"LONDON","entry_type":"MARKET","mode":"SCALP",'
+            '"entry_trigger":{"kind":"SWEEP_RECLAIM","lookback":20,"wick_ratio_min":0.4},'
+            '"filters":[{"kind":"ADX_MIN","period":14,"min_adx":18}],'
+            '"sl_profile":{"sl_mode":"ATR_MULT","atr_period":14,"atr_mult":1.5},'
+            '"tp_profile":{"tp_mode":"FIXED_R","tp1_r":1.5,"tp2_r":2.8,"partial_pct_at_tp1":50},'
+            '"exit_profile":{"trail_mode":"ATR_CHANDELIER","be_trigger_r":0.8,"be_offset_r":0.05,"chandelier_atr_mult":2.2,"time_stop_bars":0,"weekend_triple_swap_exit":true},'
+            '"rationale":"brief edge hypothesis"}'
         )
+        return prompt[:MAX_RESEARCH_PROMPT_CHARS]
 
     def _deterministic_new_setup_dsl(
         self,

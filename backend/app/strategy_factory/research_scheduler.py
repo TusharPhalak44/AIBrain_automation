@@ -1297,6 +1297,28 @@ class AIResearchScheduler:
                 "daily_trial_budget": budget,
             }
 
+        # Enforce configurable daily Gemini token budget before calling LLM
+        if self.generator.use_llm and override_raw_spec is None and override_dsl_raw is None:
+            from backend.app.ai_brain.usage_tracker import get_daily_llm_usage
+
+            tok_budget = max(1000, int(getattr(cfg, "daily_token_budget", 100000) or 100000))
+            tok_used = int(get_daily_llm_usage(db).get("total_tokens", 0) or 0)
+            if tok_used >= tok_budget:
+                msg = f"DAILY_TOKEN_BUDGET_REACHED: {tok_used:,}/{tok_budget:,} Gemini tokens used today (UTC)."
+                cfg.last_cycle_at_utc = now_utc()
+                cfg.last_cycle_summary = msg
+                db.commit()
+                return {
+                    "status": "TOKEN_BUDGET_EXHAUSTED",
+                    "message": msg,
+                    "daily_tokens_used": tok_used,
+                    "daily_token_budget": tok_budget,
+                    "daily_trials_used": daily_used,
+                    "daily_trial_budget": budget,
+                    "trials_consumed": 0,
+                    "passed": False,
+                }
+
         allow_cross = bool(getattr(cfg, "allow_cross_asset_setups", False))
         precheck_data = (vault_override is None and override_raw_spec is None and override_dsl_raw is None)
         target_symbol, target_setup, target_tf, selection_reason, parent_prop = select_next_research_target(

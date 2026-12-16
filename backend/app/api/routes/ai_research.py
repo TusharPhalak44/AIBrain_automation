@@ -59,6 +59,7 @@ router = APIRouter(prefix="/ai-research", tags=["AI Strategy Lab"])
 
 class ResearchConfigUpdateSchema(BaseModel):
     daily_trial_budget: Optional[int] = Field(None, ge=1, le=500)
+    daily_token_budget: Optional[int] = Field(None, ge=1000, le=5000000)
     new_setup_budget_pct: Optional[int] = Field(None, ge=0, le=100)
     auto_test_proposals: Optional[bool] = None
     allow_cross_asset_setups: Optional[bool] = None
@@ -305,9 +306,16 @@ def get_ai_research_status(db: Session = Depends(get_db)) -> Dict[str, Any]:
         if s["id"] != "gemini_pre_trigger_v1"
     ]
 
+    llm_usage = get_daily_llm_usage(db)
+    tok_budget = max(1000, int(getattr(cfg, "daily_token_budget", 100000) or 100000))
+    tok_used = int(llm_usage.get("total_tokens", 0) or 0)
+
     return {
         "is_running": bool(cfg.is_running),
         "daily_trial_budget": budget,
+        "daily_token_budget": tok_budget,
+        "daily_tokens_used": tok_used,
+        "daily_tokens_remaining": max(0, tok_budget - tok_used),
         "new_setup_budget_pct": int(getattr(cfg, "new_setup_budget_pct", 30) if getattr(cfg, "new_setup_budget_pct", None) is not None else 30),
         "daily_trials_used": daily_used,
         "daily_trials_remaining": max(0, budget - daily_used),
@@ -352,6 +360,8 @@ def update_ai_research_config(payload: ResearchConfigUpdateSchema, db: Session =
     cfg = get_or_create_research_config(db)
     if payload.daily_trial_budget is not None:
         cfg.daily_trial_budget = max(1, min(500, int(payload.daily_trial_budget)))
+    if payload.daily_token_budget is not None:
+        cfg.daily_token_budget = max(1000, min(5000000, int(payload.daily_token_budget)))
     if payload.new_setup_budget_pct is not None:
         cfg.new_setup_budget_pct = max(0, min(100, int(payload.new_setup_budget_pct)))
     if payload.auto_test_proposals is not None:

@@ -326,6 +326,7 @@ def init_db(bind_engine=None) -> None:
                 ("last_weekly_backfill_date_utc", "VARCHAR(16) NULL"),
                 ("dq_blocked_pairs_json", "TEXT NULL"),
                 ("new_setup_budget_pct", "INT DEFAULT 30"),
+                ("daily_token_budget", "INT DEFAULT 100000"),
             ]:
                 try:
                     conn.execute(text(f"ALTER TABLE ai_research_config ADD COLUMN {col} {col_type};"))
