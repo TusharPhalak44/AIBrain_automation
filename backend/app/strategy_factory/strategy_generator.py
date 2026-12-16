@@ -359,7 +359,8 @@ def coerce_proposal_to_combination_spec(
         tp_mode = "FIXED_R"
     tp1_r = round(max(1.0, min(4.0, float(tp_raw.get("tp1_r", 1.5)))), 3)
     tp2_r = round(max(tp1_r + 0.3, min(6.0, float(tp_raw.get("tp2_r", max(2.5, tp1_r + 1.0))))), 3)
-    partial_pct = max(0, min(100, int(tp_raw.get("partial_pct_at_tp1", 70))))
+    raw_partial = int(tp_raw.get("partial_pct_at_tp1", 70))
+    partial_pct = min((0, 50, 70), key=lambda v: abs(v - raw_partial))
     tp_rule = {
         "tp_mode": tp_mode,
         "tp1_r": tp1_r,
