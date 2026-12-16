@@ -75,6 +75,11 @@ def get_max_spread_pct_of_sl(symbol: Optional[str], mode: str) -> float:
     return float(caps[0] if mode_u == "SCALP" else caps[1])
 
 
+def get_effective_spread_cap_pct_of_sl(symbol: Optional[str], mode: str, tolerance: float = 0.10) -> float:
+    """Effective spread cap % of SL with +10% tolerance (e.g. 12.2% vs 12.0% passes)."""
+    return round(get_max_spread_pct_of_sl(symbol, mode) * (1.0 + float(tolerance)), 4)
+
+
 def all_caps() -> Dict[str, Dict[str, float]]:
     """Caps table for API/UI display."""
     return {sym: {"SCALP": c[0], "SWING": c[1]} for sym, c in SPREAD_CAP_PCT_OF_SL.items()}

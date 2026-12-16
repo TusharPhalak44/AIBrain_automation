@@ -1521,13 +1521,40 @@ class LiveIntervalScheduler:
                     if z_low and z_high and p_inval and p_dir in ("BUY", "SELL"):
                         ttl_m = int(raw_out.get("plan_ttl_minutes") or 90)
                         plan_mode = (raw_out.get("trade_style") or check_mode).upper()
-                        # Phase 2.2: Single ARMED plan per (symbol, mode) — mark prior ARMED plans SUPERSEDED
-                        strategy_arbiter.supersede_armed_plans(
-                            db=db,
-                            symbol=symbol,
-                            mode=plan_mode,
-                            reason="Superseded by fresher M15 plan",
+                        if plan_mode == "SWING":
+                            ttl_m = max(ttl_m, 60)
+                        new_mid = (float(z_low) + float(z_high)) / 2.0
+                        m15_atr_val = float(getattr(packet, "ltf_atr", 0.0) or 0.0)
+                        existing_same = (
+                            db.query(TradePlan)
+                            .filter(
+                                TradePlan.symbol == symbol,
+                                TradePlan.mode == plan_mode,
+                                TradePlan.direction == p_dir,
+                                TradePlan.status == "ARMED",
+                            )
+                            .first()
                         )
+                        if existing_same is not None:
+                            old_mid = (float(existing_same.zone_low) + float(existing_same.zone_high)) / 2.0
+                            if m15_atr_val <= 0 or abs(new_mid - old_mid) <= 0.5 * m15_atr_val:
+                                logger.info(
+                                    f"Keeping existing ARMED plan #{existing_same.id} for {symbol} {plan_mode} {p_dir} "
+                                    f"(entry delta {abs(new_mid - old_mid):.5f} <= 0.5 ATR)"
+                                )
+                                existing_same = True
+                            else:
+                                existing_same = False
+                        if existing_same is True:
+                            pass
+                        else:
+                            # Phase 2.2: Single ARMED plan per (symbol, mode) — mark prior ARMED plans SUPERSEDED
+                            strategy_arbiter.supersede_armed_plans(
+                                db=db,
+                                symbol=symbol,
+                                mode=plan_mode,
+                                reason="Superseded by fresher M15 plan",
+                            )
                         sh_json = json.dumps(getattr(packet, "short_horizon_targets", None) or {})
                         htf_c = (getattr(packet, "htf_bias_consensus", None) or {}).get("consensus", "NEUTRAL")
                         new_plan = TradePlan(
