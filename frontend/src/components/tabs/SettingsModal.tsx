@@ -72,6 +72,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   // Telegram
   const [telegramToken, setTelegramToken] = useState("");
   const [telegramChatId, setTelegramChatId] = useState("");
+  const [telegramEnabled, setTelegramEnabled] = useState(true);
+  const [telegramNotifyPreTrigger, setTelegramNotifyPreTrigger] = useState(true);
+  const [telegramSilentPreTrigger, setTelegramSilentPreTrigger] = useState(true);
+  const [telegramNotifyExecutions, setTelegramNotifyExecutions] = useState(true);
+  const [telegramNotifyBeAndPartials, setTelegramNotifyBeAndPartials] = useState(true);
+  const [telegramNotifyClosures, setTelegramNotifyClosures] = useState(true);
+  const [telegramNotifySystemAlerts, setTelegramNotifySystemAlerts] = useState(true);
   const [isSendingTestTelegram, setIsSendingTestTelegram] = useState(false);
 
   // Diagnostics
@@ -191,6 +198,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setKillDisconnectSec(data.kill_switch_mt5_disconnect_sec ?? 120);
       setKillMaxLosses(data.kill_switch_max_consecutive_losses ?? 4);
       setTelegramChatId(data.telegram_admin_chat_id || "");
+      setTelegramEnabled(data.telegram_enabled !== false);
+      setTelegramNotifyPreTrigger(data.telegram_notify_pre_trigger !== false);
+      setTelegramSilentPreTrigger(data.telegram_silent_pre_trigger !== false);
+      setTelegramNotifyExecutions(data.telegram_notify_executions !== false);
+      setTelegramNotifyBeAndPartials(data.telegram_notify_be_and_partials !== false);
+      setTelegramNotifyClosures(data.telegram_notify_closures !== false);
+      setTelegramNotifySystemAlerts(data.telegram_notify_system_alerts !== false);
     } catch (e: any) {
       console.error("Failed to load settings:", e);
     }
@@ -342,6 +356,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     try {
       const payload: any = {
         telegram_admin_chat_id: telegramChatId.trim(),
+        telegram_enabled: telegramEnabled,
+        telegram_notify_pre_trigger: telegramNotifyPreTrigger,
+        telegram_silent_pre_trigger: telegramSilentPreTrigger,
+        telegram_notify_executions: telegramNotifyExecutions,
+        telegram_notify_be_and_partials: telegramNotifyBeAndPartials,
+        telegram_notify_closures: telegramNotifyClosures,
+        telegram_notify_system_alerts: telegramNotifySystemAlerts,
       };
       if (telegramToken && telegramToken !== "••••••••") {
         payload.telegram_bot_token = telegramToken.trim();
@@ -635,6 +656,32 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
               )}
 
+              {/* Push Notification Toggles */}
+              <div className="bg-slate-900/60 border border-slate-800 rounded-lg p-3 space-y-2">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-1">
+                  Push Notification Alerts
+                </div>
+                {[
+                  { label: "Enable Telegram Notifications (Master)", val: telegramEnabled, set: setTelegramEnabled },
+                  { label: "Pre-Trigger Setup Radar Alerts", val: telegramNotifyPreTrigger, set: setTelegramNotifyPreTrigger },
+                  { label: "Silent Pre-Trigger Alerts (No Sound)", val: telegramSilentPreTrigger, set: setTelegramSilentPreTrigger },
+                  { label: "Live Trade Execution Alerts", val: telegramNotifyExecutions, set: setTelegramNotifyExecutions },
+                  { label: "Break-Even & TP1 Partial Alerts", val: telegramNotifyBeAndPartials, set: setTelegramNotifyBeAndPartials },
+                  { label: "Trade Closure & P&L Alerts", val: telegramNotifyClosures, set: setTelegramNotifyClosures },
+                  { label: "System Guardrail & Digest Alerts", val: telegramNotifySystemAlerts, set: setTelegramNotifySystemAlerts },
+                ].map((item) => (
+                  <label key={item.label} className="flex items-center justify-between text-xs text-slate-200 cursor-pointer py-0.5">
+                    <span>{item.label}</span>
+                    <input
+                      type="checkbox"
+                      checked={item.val}
+                      onChange={(e) => item.set(e.target.checked)}
+                      className="h-4 w-4 rounded border-slate-700 bg-slate-800 text-cyan-500 focus:ring-cyan-500"
+                    />
+                  </label>
+                ))}
+              </div>
+
               <div className="flex justify-between items-center pt-2 border-t border-slate-800/80">
                 <button
                   disabled={isTestingGemini}
@@ -808,6 +855,32 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     Bots cannot message themselves. Send /start to your bot in Telegram, then click Auto-Detect Chat ID.
                   </div>
                 )}
+              </div>
+
+              {/* Push Notification Toggles */}
+              <div className="bg-slate-900/60 border border-slate-800 rounded-lg p-3 space-y-2">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-1">
+                  Push Notification Alerts
+                </div>
+                {[
+                  { label: "Enable Telegram Notifications (Master)", val: telegramEnabled, set: setTelegramEnabled },
+                  { label: "Pre-Trigger Setup Radar Alerts", val: telegramNotifyPreTrigger, set: setTelegramNotifyPreTrigger },
+                  { label: "Silent Pre-Trigger Alerts (No Sound)", val: telegramSilentPreTrigger, set: setTelegramSilentPreTrigger },
+                  { label: "Live Trade Execution Alerts", val: telegramNotifyExecutions, set: setTelegramNotifyExecutions },
+                  { label: "Break-Even & TP1 Partial Alerts", val: telegramNotifyBeAndPartials, set: setTelegramNotifyBeAndPartials },
+                  { label: "Trade Closure & P&L Alerts", val: telegramNotifyClosures, set: setTelegramNotifyClosures },
+                  { label: "System Guardrail & Digest Alerts", val: telegramNotifySystemAlerts, set: setTelegramNotifySystemAlerts },
+                ].map((item) => (
+                  <label key={item.label} className="flex items-center justify-between text-xs text-slate-200 cursor-pointer py-0.5">
+                    <span>{item.label}</span>
+                    <input
+                      type="checkbox"
+                      checked={item.val}
+                      onChange={(e) => item.set(e.target.checked)}
+                      className="h-4 w-4 rounded border-slate-700 bg-slate-800 text-cyan-500 focus:ring-cyan-500"
+                    />
+                  </label>
+                ))}
               </div>
 
               <div className="flex justify-between items-center pt-2 border-t border-slate-800/80">
