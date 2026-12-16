@@ -37,6 +37,7 @@ from backend.app.strategy_factory.research_scheduler import (
     execute_proposal_in_factory,
     generate_daily_research_digest,
     get_daily_llm_error_stats,
+    get_daily_research_tokens_used,
     get_daily_trials_used,
     get_dq_blocked_pairs,
     get_global_trials_total,
@@ -309,7 +310,7 @@ def get_ai_research_status(db: Session = Depends(get_db)) -> Dict[str, Any]:
 
     llm_usage = get_daily_llm_usage(db)
     tok_budget = max(1000, int(getattr(cfg, "daily_token_budget", 100000) or 100000))
-    tok_used = int(llm_usage.get("total_tokens", 0) or 0)
+    tok_used = get_daily_research_tokens_used(db)
 
     return {
         "is_running": bool(cfg.is_running),

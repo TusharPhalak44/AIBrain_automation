@@ -333,6 +333,25 @@ def get_daily_trials_used(db: Session, *, now_dt: Optional[datetime] = None) -> 
     return int(used)
 
 
+def get_daily_research_tokens_used(db: Session, *, now_dt: Optional[datetime] = None) -> int:
+    """Count Gemini tokens used today (UTC) strictly by AI Strategy Lab research calls."""
+    from backend.app.db.models import GeminiUsageLedger
+
+    now = _as_utc(now_dt or now_utc())
+    assert now is not None
+    day_start = now.replace(hour=0, minute=0, second=0, microsecond=0).replace(tzinfo=None)
+    used = (
+        db.query(func.coalesce(func.sum(GeminiUsageLedger.total_tokens), 0))
+        .filter(
+            GeminiUsageLedger.created_at_utc >= day_start,
+            GeminiUsageLedger.call_purpose.in_(["AI_STRATEGY_GEN", "AI_NEW_SETUP_INVENTION"]),
+        )
+        .scalar()
+        or 0
+    )
+    return int(used)
+
+
 def get_global_trials_total(db: Session) -> int:
     """Return global cumulative trials across ALL factory runs."""
     return int(db.query(func.coalesce(func.sum(FactoryRun.n_trials), 0)).scalar() or 0)
@@ -1324,12 +1343,10 @@ class AIResearchScheduler:
                 "daily_trial_budget": budget,
             }
 
-        # Enforce configurable daily Gemini token budget before calling LLM
+        # Enforce configurable daily Gemini token budget (scoped to Strategy Lab research calls)
         if self.generator.use_llm and override_raw_spec is None and override_dsl_raw is None:
-            from backend.app.ai_brain.usage_tracker import get_daily_llm_usage
-
             tok_budget = max(1000, int(getattr(cfg, "daily_token_budget", 100000) or 100000))
-            tok_used = int(get_daily_llm_usage(db).get("total_tokens", 0) or 0)
+            tok_used = get_daily_research_tokens_used(db)
             if tok_used >= tok_budget:
                 msg = f"DAILY_TOKEN_BUDGET_REACHED: {tok_used:,}/{tok_budget:,} Gemini tokens used today (UTC)."
                 cfg.last_cycle_at_utc = now_utc()
