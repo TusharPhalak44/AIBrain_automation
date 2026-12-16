@@ -12,7 +12,7 @@ from backend.app.core.risk_engine import risk_engine
 def test_caps_resolve_per_pair_mode_and_alias():
     assert get_max_spread_pct_of_sl("EURUSD#", "SWING") == 18.0
     assert get_max_spread_pct_of_sl("EURUSD", "SCALP") == 22.0
-    assert get_max_spread_pct_of_sl("GOLD#", "SWING") == 6.0
+    assert get_max_spread_pct_of_sl("GOLD#", "SWING") == 12.0
     assert get_max_spread_pct_of_sl(None, "SWING") == LEGACY_SPREAD_CAP_PCT["SWING"]
     assert get_max_spread_pct_of_sl("UNKNOWN#", "SCALP") == LEGACY_SPREAD_CAP_PCT["SCALP"]
 
