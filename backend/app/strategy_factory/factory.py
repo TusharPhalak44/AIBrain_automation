@@ -13,7 +13,7 @@ Enforces all Plan Sections 5 & 6 + Phase 4 Hard Requirements:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
 import hashlib
@@ -69,13 +69,31 @@ FORBIDDEN_FACTORY_STATUSES = {"SHADOW", "PAPER", "DEMO", "LIVE_SMALL", "LIVE"}
 _DEFAULT_EQUITY_DIR = Path(__file__).resolve().parents[1] / "data" / "factory_equity_curves"
 
 
+DEFAULT_MIN_IS_TRADES_BY_TF: Dict[str, int] = {
+    "M1": 150,
+    "M5": 150,
+    "M15": 80,
+    "M30": 65,
+    "H1": 50,
+    "H2": 40,
+    "H4": 30,
+    "D1": 20,
+}
+
+DEFAULT_MIN_OOS_TRADES_BY_TF: Dict[str, int] = {
+    tf: max(1, n // 2) for tf, n in DEFAULT_MIN_IS_TRADES_BY_TF.items()
+}
+
+
 @dataclass
 class FactoryValidationConfig:
-    """Validation thresholds matching Plan Sections 5.3 & 5.4 + User Phase 4 requirements."""
+    """Validation thresholds matching Plan Sections 5.3 & 5.4 + per-TF IS/OOS min trade gates."""
 
-    min_is_trades: int = 100
-    min_oos_trades_scalp: int = 100
-    min_oos_trades_swing: int = 40
+    min_is_trades: Optional[int] = None
+    min_oos_trades_scalp: Optional[int] = None
+    min_oos_trades_swing: Optional[int] = None
+    min_is_trades_by_tf: Dict[str, int] = field(default_factory=lambda: dict(DEFAULT_MIN_IS_TRADES_BY_TF))
+    min_oos_trades_by_tf: Dict[str, int] = field(default_factory=lambda: dict(DEFAULT_MIN_OOS_TRADES_BY_TF))
     min_holdout_trades: int = 30
     wf_folds: int = 3
     embargo_bars: int = 24
@@ -97,6 +115,22 @@ class FactoryValidationConfig:
     initial_equity: float = 10000.0
     risk_pct: float = 0.5
     count_global_trials: bool = False
+
+    def min_is_trades_for_tf(self, tf: str) -> int:
+        if self.min_is_trades is not None:
+            return int(self.min_is_trades)
+        return int(self.min_is_trades_by_tf.get(str(tf or "M15").upper(), 80))
+
+    def min_oos_trades_for_tf(self, tf: str) -> int:
+        tf_u = str(tf or "M15").upper()
+        is_swing = tf_u in ("H1", "H2", "H4", "D1")
+        if is_swing and self.min_oos_trades_swing is not None:
+            return int(self.min_oos_trades_swing)
+        if not is_swing and self.min_oos_trades_scalp is not None:
+            return int(self.min_oos_trades_scalp)
+        if tf_u in self.min_oos_trades_by_tf:
+            return int(self.min_oos_trades_by_tf[tf_u])
+        return max(1, self.min_is_trades_for_tf(tf_u) // 2)
 
 
 def _dec(val: Any, places: int = 4) -> Decimal:
@@ -557,7 +591,11 @@ class StrategyFactory:
         if use_optuna_refinement and self.cfg.optuna_trials_per_top > 0 and trial_records:
             ranked_coarse = sorted(
                 trial_records,
-                key=lambda r: (r["is_metrics"]["trades"] >= self.cfg.min_is_trades, r["wf_metrics"]["expectancy_r"], r["is_metrics"]["expectancy_r"]),
+                key=lambda r: (
+                    r["is_metrics"]["trades"] >= self.cfg.min_is_trades_for_tf(r["spec"].signal_tf),
+                    r["wf_metrics"]["expectancy_r"],
+                    r["is_metrics"]["expectancy_r"],
+                ),
                 reverse=True,
             )
             top_seeds = ranked_coarse[: max(1, int(self.cfg.optuna_top_k))]
@@ -589,7 +627,8 @@ class StrategyFactory:
                         lambda_dd=self.cfg.lambda_dd,
                     )
                     # Objective optimizes development WF score (NEVER sees holdout!)
-                    obj = m_wf["score"] if m_is["trades"] >= self.cfg.min_is_trades else -1000.0 + m_is["trades"]
+                    min_is_cand = self.cfg.min_is_trades_for_tf(cand_spec.signal_tf)
+                    obj = m_wf["score"] if m_is["trades"] >= min_is_cand else -1000.0 + m_is["trades"]
                     return obj, {
                         "is_out": o_is,
                         "is_metrics": m_is,
@@ -684,10 +723,13 @@ class StrategyFactory:
                 window_type="IS",
                 equity_dir=self.equity_dir,
             )
-            is_ok = is_m["trades"] >= self.cfg.min_is_trades and is_m["expectancy_r"] > 0.0
+            min_is_req = self.cfg.min_is_trades_for_tf(spec.signal_tf)
+            min_oos_req = self.cfg.min_oos_trades_for_tf(spec.signal_tf)
+
+            is_ok = is_m["trades"] >= min_is_req and is_m["expectancy_r"] > 0.0
             is_fails: List[str] = []
-            if is_m["trades"] < self.cfg.min_is_trades:
-                is_fails.append(f"INSUFFICIENT_IS_TRADES ({is_m['trades']} < {self.cfg.min_is_trades})")
+            if is_m["trades"] < min_is_req:
+                is_fails.append(f"INSUFFICIENT_IS_TRADES ({is_m['trades']} < {min_is_req})")
             if is_m["expectancy_r"] <= 0.0:
                 is_fails.append(f"IS_NON_POSITIVE ({is_m['expectancy_r']})")
             self._append_backtest_result(
@@ -703,12 +745,8 @@ class StrategyFactory:
                 equity_curve_ref=is_eq_ref,
             )
 
-            # Determine min OOS trades (scalp vs swing)
-            is_swing = spec.signal_tf in ("H1", "H2", "H4", "D1")
-            min_oos_req = self.cfg.min_oos_trades_swing if is_swing else self.cfg.min_oos_trades_scalp
-
             # Check gates strictly in plan order
-            if is_m["trades"] < self.cfg.min_is_trades:
+            if is_m["trades"] < min_is_req:
                 fail_reasons.append("INSUFFICIENT_IS_TRADES")
                 gate_rejections["INSUFFICIENT_IS_TRADES"] += 1
             elif is_m["expectancy_r"] <= 0.0:
