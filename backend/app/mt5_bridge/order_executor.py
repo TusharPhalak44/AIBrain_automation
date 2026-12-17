@@ -463,6 +463,30 @@ class OrderExecutor:
             if not ok_lot:
                 return None, f"RiskEngine rejected lot size: {lot_msg}"
 
+            # Hard pre-order_send safety cap: dollar risk at SL MUST NEVER exceed 2.0% of equity
+            _sl_dist_cap = abs(float(entry if local_is_limit else live_price) - float(cur_sl))
+            _val_per_lot_cap = (
+                (_sl_dist_cap / tick_size) * tick_val
+                if (tick_size > 0 and tick_val > 0)
+                else (_sl_dist_cap * contract_size)
+            )
+            _hard_max_usd = float(sizing_equity) * 0.02
+            if _val_per_lot_cap > 0 and (vol * _val_per_lot_cap) > (_hard_max_usd + 1e-6):
+                import math as _math
+                _capped_vol = _math.floor((_hard_max_usd / _val_per_lot_cap) / vol_step) * vol_step
+                _capped_vol = round(max(0.0, _capped_vol), 4)
+                if _capped_vol < vol_min:
+                    return (
+                        None,
+                        f"Hard 2% equity risk cap breached: min lot {vol_min} risks "
+                        f"${vol_min * _val_per_lot_cap:.2f} > 2% of ${sizing_equity:.2f} (${_hard_max_usd:.2f}).",
+                    )
+                logger.warning(
+                    f"[HARD_2PCT_CAP] {symbol}: clamped lots {vol}->{_capped_vol} "
+                    f"(${_capped_vol * _val_per_lot_cap:.2f} <= ${_hard_max_usd:.2f})"
+                )
+                vol = _capped_vol
+
             embed_hash = idempotency_key is not None
             if local_is_limit:
                 order_type = mt5.ORDER_TYPE_BUY_LIMIT if dir_u == "BUY" else mt5.ORDER_TYPE_SELL_LIMIT
