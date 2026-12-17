@@ -1259,6 +1259,8 @@ class PromotionManager:
             if self._last_evaluated_bar_key.get(combo.id) == bar_key:
                 continue
 
+            _eval_tag = "[PROBATION_EVAL]" if stage == "PROBATION" else "[COMBO_EVAL]"
+
             # For SHADOW, also guard against duplicate rows across server restarts
             if stage == "SHADOW":
                 dup_shadow = (
@@ -1275,8 +1277,18 @@ class PromotionManager:
 
             # Day-of-week & session filters
             if days_allowed and bar_dt.weekday() not in days_allowed:
+                self._last_evaluated_bar_key[combo.id] = bar_key
+                logger.info(
+                    f"{_eval_tag} combo=#{combo.id} ({combo.strategy_id}) {sym_u} {signal_tf} "
+                    f"bar={bar_dt.isoformat()} signal=NONE reason=DAY_NOT_ALLOWED(wd={bar_dt.weekday()})"
+                )
                 continue
             if not _session_matches(bar_dt, str(combo.session_window or "ALL")):
+                self._last_evaluated_bar_key[combo.id] = bar_key
+                logger.info(
+                    f"{_eval_tag} combo=#{combo.id} ({combo.strategy_id}) {sym_u} {signal_tf} "
+                    f"bar={bar_dt.isoformat()} signal=NONE reason=OUTSIDE_SESSION({combo.session_window})"
+                )
                 continue
 
             # Strictly causal ATR / volatility percentile / regime computation
@@ -1289,6 +1301,11 @@ class PromotionManager:
             else:
                 vol_pct = 50.0
             if vol_pct < float(regime_cfg.get("vol_pct_min", 0.0)) or vol_pct > float(regime_cfg.get("vol_pct_max", 100.0)):
+                self._last_evaluated_bar_key[combo.id] = bar_key
+                logger.info(
+                    f"{_eval_tag} combo=#{combo.id} ({combo.strategy_id}) {sym_u} {signal_tf} "
+                    f"bar={bar_dt.isoformat()} signal=NONE reason=VOL_PCT_FILTER({vol_pct:.1f}%)"
+                )
                 continue
 
             closes = closed_window["close"].astype(float)
@@ -1298,6 +1315,11 @@ class PromotionManager:
             cur_regime = "TREND" if ema_gap_atr >= 0.75 else "RANGE"
             req_regime = str(regime_cfg.get("regime", "ANY")).upper()
             if req_regime in ("TREND", "RANGE") and cur_regime != req_regime:
+                self._last_evaluated_bar_key[combo.id] = bar_key
+                logger.info(
+                    f"{_eval_tag} combo=#{combo.id} ({combo.strategy_id}) {sym_u} {signal_tf} "
+                    f"bar={bar_dt.isoformat()} signal=NONE reason=REGIME_MISMATCH({cur_regime}!={req_regime})"
+                )
                 continue
 
             # Compute closed-bar HTF bias from timeframe_dfs or fallback to packet htf_bias_consensus
@@ -1339,15 +1361,34 @@ class PromotionManager:
             try:
                 sig = strat.signal(features_i, {signal_tf: closed_window}, strat_params)
             except Exception as sig_err:
-                logger.debug(f"Active combination #{combo.id} signal() error on {sym_u}: {sig_err}")
+                self._last_evaluated_bar_key[combo.id] = bar_key
+                logger.warning(
+                    f"{_eval_tag} combo=#{combo.id} ({combo.strategy_id}) {sym_u} {signal_tf} "
+                    f"bar={bar_dt.isoformat()} signal=ERROR reason={sig_err}"
+                )
                 continue
             if sig is None:
+                self._last_evaluated_bar_key[combo.id] = bar_key
+                logger.info(
+                    f"{_eval_tag} combo=#{combo.id} ({combo.strategy_id}) {sym_u} {signal_tf} "
+                    f"bar={bar_dt.isoformat()} signal=NONE reason=NO_SETUP_ON_BAR"
+                )
                 continue
 
             if htf_filter != "NONE" and htf_bias != "NEUTRAL":
                 if sig.direction.upper() == "BUY" and htf_bias == "BEARISH":
+                    self._last_evaluated_bar_key[combo.id] = bar_key
+                    logger.info(
+                        f"{_eval_tag} combo=#{combo.id} ({combo.strategy_id}) {sym_u} {signal_tf} "
+                        f"bar={bar_dt.isoformat()} signal=BUY_BLOCKED reason=HTF_BEARISH"
+                    )
                     continue
                 if sig.direction.upper() == "SELL" and htf_bias == "BULLISH":
+                    self._last_evaluated_bar_key[combo.id] = bar_key
+                    logger.info(
+                        f"{_eval_tag} combo=#{combo.id} ({combo.strategy_id}) {sym_u} {signal_tf} "
+                        f"bar={bar_dt.isoformat()} signal=SELL_BLOCKED reason=HTF_BULLISH"
+                    )
                     continue
 
             plan = build_parameterised_trade_plan(
@@ -1360,7 +1401,18 @@ class PromotionManager:
                 tp_cfg=tp_cfg,
             )
             if not plan.get("valid"):
+                self._last_evaluated_bar_key[combo.id] = bar_key
+                logger.info(
+                    f"{_eval_tag} combo=#{combo.id} ({combo.strategy_id}) {sym_u} {signal_tf} "
+                    f"bar={bar_dt.isoformat()} signal={sig.direction.upper()}_INVALID reason={plan.get('reason', 'INVALID_PLAN')}"
+                )
                 continue
+
+            logger.info(
+                f"{_eval_tag} combo=#{combo.id} ({combo.strategy_id}) {sym_u} {signal_tf} "
+                f"bar={bar_dt.isoformat()} signal={sig.direction.upper()} "
+                f"entry={plan.get('entry_price')} sl={plan.get('sl')} tp1={plan.get('tp1')}"
+            )
 
             # Mark bar evaluated before dispatch so a single closed bar only dispatches once
             self._last_evaluated_bar_key[combo.id] = bar_key
