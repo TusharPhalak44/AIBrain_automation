@@ -854,6 +854,31 @@ def test_disabled_pair_blocked_in_scanner_dispatch_and_watcher(db_session):
     assert any(o["plan_id"] == plan.id and o["status"] == "CANCELLED" for o in outcomes)
 
 
+def test_strategy_pack_adapter_accepts_live_signal_signature():
+    """PROBATION pack strategies must accept signal(features, bars, params) and honor evaluate()['signal']."""
+    from backend.app.strategy_factory.promotion_manager import _hydrate_strategy_pack_adapter
+
+    adapter = _hydrate_strategy_pack_adapter("01_gold_m15_london_asian_breakout")
+    assert adapter is not None
+
+    idx = pd.date_range("2026-12-16 00:00", periods=280, freq="15min", tz="UTC")
+    close = np.linspace(2600.0, 2620.0, len(idx))
+    df = pd.DataFrame(
+        {
+            "time": idx,
+            "open": close,
+            "high": close + 1.5,
+            "low": close - 1.5,
+            "close": close,
+            "tick_volume": 100,
+            "spread": 20,
+        }
+    )
+    # Outside the London window the pack returns no setup; the call itself must not raise.
+    sig = adapter.signal({"symbol": "GOLD#", "spread_points": 20}, {"M15": df}, {})
+    assert sig is None or sig.direction in ("BUY", "SELL")
+
+
 
 
 

@@ -70,13 +70,13 @@ class CryptoVault:
         """
         Mask a secret string for safe UI representation.
         - Passwords: fully masked as 8 bullets.
-        - API keys: 8 bullets followed by the last 3 visible characters.
+        - API keys: 8 bullets followed by the last 4 visible characters.
         """
         if not plain_text:
             return ""
         if is_password or len(plain_text) <= 6:
             return MASK_CHAR * 8
-        return f"{MASK_CHAR * 8}{plain_text[-3:]}"
+        return f"{MASK_CHAR * 8}{plain_text[-4:]}"
 
 
 crypto_vault = CryptoVault()

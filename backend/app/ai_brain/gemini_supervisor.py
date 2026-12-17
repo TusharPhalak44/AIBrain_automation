@@ -1174,6 +1174,7 @@ class GeminiSupervisor:
         packet: MarketPacket,
         account_type: str = "DEMO",
         db: Optional[Session] = None,
+        call_purpose: str = "LIVE_SCAN",
     ) -> GeminiAnalysisReport:
         """
         Execute supervisory analysis for a pair, save GeminiAnalysisReport to MySQL,
@@ -1242,15 +1243,9 @@ class GeminiSupervisor:
                         f"Provide your structured supervisory judgment conforming strictly to the response schema."
                     )
 
-                    # Candidate models fallback chain (Free-tier safe GA models ONLY)
+                    # Decision calls use only the configured decision model (no hardcoded fallback names).
                     clean_m = model_name.strip().removeprefix("models/")
-                    candidates = [clean_m, "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3-flash-preview"]
-                    seen = set()
-                    ordered_models = []
-                    for m in candidates:
-                        if m and m not in seen and "3.1-pro" not in m:
-                            seen.add(m)
-                            ordered_models.append(m)
+                    ordered_models = [clean_m] if clean_m else []
 
                     response = None
                     last_err = None
@@ -1492,7 +1487,13 @@ class GeminiSupervisor:
                     analysis_result = self._safe_wait_output(packet, f"Gemini decision error ({e})")
 
             if analysis_result is None:
-                analysis_result = self._fallback_deterministic_supervision(packet, active_rules, pattern_memory)
+                logger.warning(
+                    f"[DECISION] {packet.symbol} model={chosen_model} tokens=0 "
+                    f"purpose={call_purpose or 'LIVE_SCAN'} unavailable -> WAIT (never trade)"
+                )
+                analysis_result = self._safe_wait_output(
+                    packet, "Gemini decision model unavailable; WAIT (never trade)."
+                )
 
             # Python Post-LLM Safeguard: if ADR > 75% on a SWING, cap TP2 = TP1 (100% exit at nearest H1 swing)
             try:
@@ -1614,16 +1615,22 @@ class GeminiSupervisor:
                 # Record token usage ledger if response returned
                 if response is not None:
                     try:
-                        record_gemini_usage(
+                        ledger = record_gemini_usage(
                             db=save_db,
                             model_id=chosen_model,
-                            call_purpose="LIVE_SCAN",
+                            call_purpose=call_purpose or "LIVE_SCAN",
                             response=response,
                             latency_ms=latency_ms,
                             symbol=packet.symbol,
                             account_type=account_type,
                             report_id=report.id,
                             http_status=200,
+                        )
+                        logger.info(
+                            f"[DECISION] {packet.symbol} model={chosen_model} "
+                            f"tokens={int(getattr(ledger, 'total_tokens', 0) or 0)} "
+                            f"latency={latency_ms}ms purpose={call_purpose or 'LIVE_SCAN'} "
+                            f"decision={report.decision}"
                         )
                     except Exception as ex_usage:
                         logger.warning(f"Failed to record usage ledger: {ex_usage}")

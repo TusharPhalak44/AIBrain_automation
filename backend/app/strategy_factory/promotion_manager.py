@@ -1201,6 +1201,11 @@ class PromotionManager:
             signal_tf = str(combo.signal_tf or "M15").strip().upper()
             df_raw = drop_forming_bar(timeframe_dfs.get(signal_tf), signal_tf, now)
             if df_raw is None or not isinstance(df_raw, pd.DataFrame) or len(df_raw) < 26:
+                if stage == "PROBATION":
+                    logger.info(
+                        f"[PROBATION_EVAL] combo=#{combo.id} ({combo.strategy_id}) {sym_u} {signal_tf} "
+                        f"signal=NONE reason=INSUFFICIENT_BARS"
+                    )
                 continue
 
             # Resolve strategy (supports standard adapters, AI-invented DSL setups, and validated strategy_pack modules)
@@ -1208,6 +1213,11 @@ class PromotionManager:
                 if str(combo.strategy_id or "").startswith("ai_dsl_"):
                     strat = hydrate_invented_setup_adapter(db, combo.strategy_id)
                     if strat is None:
+                        if stage == "PROBATION":
+                            logger.info(
+                                f"[PROBATION_EVAL] combo=#{combo.id} ({combo.strategy_id}) {sym_u} {signal_tf} "
+                                f"signal=NONE reason=STRATEGY_UNRESOLVED"
+                            )
                         continue
                 else:
                     try:
@@ -1215,9 +1225,20 @@ class PromotionManager:
                     except KeyError:
                         strat = _hydrate_strategy_pack_adapter(combo.strategy_id)
                         if strat is None:
+                            if stage == "PROBATION":
+                                logger.info(
+                                    f"[PROBATION_EVAL] combo=#{combo.id} ({combo.strategy_id}) {sym_u} {signal_tf} "
+                                    f"signal=NONE reason=STRATEGY_UNRESOLVED"
+                                )
                             continue
             except Exception as strat_err:
-                logger.debug(f"Active combination #{combo.id} strategy resolve skipped: {strat_err}")
+                if stage == "PROBATION":
+                    logger.warning(
+                        f"[PROBATION_EVAL] combo=#{combo.id} ({combo.strategy_id}) {sym_u} {signal_tf} "
+                        f"signal=ERROR reason={strat_err}"
+                    )
+                else:
+                    logger.debug(f"Active combination #{combo.id} strategy resolve skipped: {strat_err}")
                 continue
 
             try:
@@ -1511,19 +1532,40 @@ def _hydrate_strategy_pack_adapter(strategy_id: str):
         name = sid
         params_schema = {}
 
-        def signal(self, df, htf_df=None, params=None):
+        def signal(self, features, bars=None, params=None):
+            from backend.app.execution.strategy_protocol import Signal
+
+            # Live loop calls signal(features, bars_by_tf, params). Older callers pass a DataFrame.
+            df = None
+            if isinstance(bars, dict):
+                df = next((v for v in bars.values() if v is not None and len(v) > 0), None)
+            elif bars is not None and hasattr(bars, "columns"):
+                df = bars
+            elif hasattr(features, "columns"):
+                df = features
+                if isinstance(bars, dict):
+                    params = bars
+            if df is None or "close" not in getattr(df, "columns", []):
+                return None
             merged = {**default_params, **(params or {})}
             res = eval_fn(df, merged)
-            if not isinstance(res, dict) or res.get("direction") not in ("BUY", "SELL"):
+            if not isinstance(res, dict):
                 return None
-            return SimpleNamespace(
-                direction=res["direction"],
-                entry=float(res.get("entry") or df["close"].iloc[-1]),
-                invalidation_price=float(res.get("sl") or 0.0),
-                tp1=float(res.get("tp1") or 0.0),
-                tp2=float(res.get("tp2") or 0.0),
-                mode=str(res.get("mode") or "SCALP").upper(),
+            direction = str(res.get("signal") or res.get("direction") or "").upper()
+            if direction not in ("BUY", "SELL"):
+                return None
+            entry = float(res.get("entry") or df["close"].iloc[-1])
+            sl = float(res.get("sl") or 0.0)
+            return Signal(
+                direction=direction,
+                entry_type=str(res.get("entry_type") or "MARKET").upper(),
+                entry_price=entry,
+                invalidation_price=sl,
                 reason=str(res.get("reason") or sid),
+                archetype="STRATEGY_PACK",
+                mode=str(res.get("mode") or "SCALP").upper(),
+                strategy_id=sid,
+                metadata={"tp1": res.get("tp1"), "tp2": res.get("tp2")},
             )
 
     return _PackAdapter()

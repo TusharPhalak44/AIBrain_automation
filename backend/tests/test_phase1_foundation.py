@@ -45,7 +45,7 @@ def test_crypto_vault_encryption_and_safe_masking(db_session):
     # Masking tests
     api_mask = crypto_vault.mask_secret(test_secret)
     assert api_mask.startswith("••••••••")
-    assert api_mask.endswith("345")
+    assert api_mask.endswith("2345")
     assert crypto_vault.is_masked_value(api_mask) is True
 
     pwd_mask = crypto_vault.mask_secret("MySecretTradingPassword", is_password=True)

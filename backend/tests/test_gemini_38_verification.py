@@ -126,21 +126,14 @@ def test_test_gemini_endpoint_reports_exact_error_without_silent_fallback(client
         assert "503 Service Unavailable" in detail["message"]
 
 
-def test_supervisor_fallback_chain_excludes_pro():
-    """Verify that supervisory candidate fallback chain does not include gemini-3.1-pro-preview."""
-    # When supervisor loads client and model
-    model_name = "gemini-3.8-flash"
-    clean_m = model_name.strip().removeprefix("models/")
-    candidates = [clean_m, "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3-flash-preview"]
-    seen = set()
-    ordered_models = []
-    for m in candidates:
-        if m and m not in seen and "3.1-pro" not in m:
-            seen.add(m)
-            ordered_models.append(m)
+def test_supervisor_uses_only_configured_decision_model():
+    """Decision scans must call only the configured model, with no hardcoded fallback names."""
+    from pathlib import Path
 
-    assert "gemini-3.1-pro-preview" not in ordered_models
-    assert ordered_models == ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3-flash-preview"]
+    src = Path(__file__).resolve().parents[1] / "app" / "ai_brain" / "gemini_supervisor.py"
+    text = src.read_text(encoding="utf-8")
+    assert 'candidates = [clean_m, "gemini-3.8-flash"' not in text
+    assert "ordered_models = [clean_m] if clean_m else []" in text
 
 
 def test_gemini_models_list_endpoint(client):
