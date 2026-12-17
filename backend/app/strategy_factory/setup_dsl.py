@@ -1043,6 +1043,11 @@ class DSLStrategyAdapter:
         if (direction == "BUY" and inv >= cur_close) or (direction == "SELL" and inv <= cur_close):
             return None
 
+        risk_dist = abs(cur_close - inv)
+        sign = 1.0 if direction == "BUY" else -1.0
+        tp1_val = round(cur_close + sign * risk_dist * float(self.spec.tp_profile.tp1_r), 6)
+        tp2_val = round(cur_close + sign * risk_dist * float(self.spec.tp_profile.tp2_r), 6)
+
         return Signal(
             direction=direction,
             entry_type=str(p["entry_type"]),
@@ -1052,7 +1057,7 @@ class DSLStrategyAdapter:
             archetype=f"AI_DSL_{self.spec.entry_trigger.kind}",
             mode=self.spec.mode,
             strategy_id=self.id,
-            metadata={"dsl_hash": self.logic_hash, "atr": cur_atr},
+            metadata={"dsl_hash": self.logic_hash, "atr": cur_atr, "tp1": tp1_val, "tp2": tp2_val},
         )
 
 

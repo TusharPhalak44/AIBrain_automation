@@ -106,8 +106,8 @@ FORBIDDEN_AI_CODE_IDENTIFIERS = {
 VALID_HTF_FILTERS = ("NONE", "H1", "H4", "CONSENSUS")
 VALID_SESSIONS = ("ALL", "ASIA", "LONDON", "NY", "LONDON_NY_OVERLAP")
 VALID_TRAIL_MODES = ("NONE", "ATR_CHANDELIER", "SWING_PIVOT", "HWM_TIERS", "PARABOLIC_STEP")
-VALID_SL_MODES = ("ATR_MULT", "SWING_POINT", "M15_STRUCTURE", "M5_ATR", "M1_SWEEP")
-VALID_TP_MODES = ("FIXED_R", "STRUCTURAL", "HYBRID")
+VALID_SL_MODES = ("ATR_MULT", "SWING_POINT", "M15_STRUCTURE", "M5_ATR", "M1_SWEEP", "FIXED_R_FROM_INVALIDATION")
+VALID_TP_MODES = ("FIXED_R", "STRUCTURAL", "HYBRID", "STRATEGY", "SWING_TARGET")
 VALID_TIMEFRAMES = ("M5", "M15", "M30", "H1", "H4")
 
 CRYPTO_BASES = {"BTCUSD", "ETHUSD", "SOLUSD", "XRPUSD", "BNBUSD", "ADAUSD", "DOGEUSD"}
@@ -342,21 +342,26 @@ def coerce_proposal_to_combination_spec(
         "limit_ttl_bars": max(2, min(48, int(entry_raw.get("limit_ttl_bars", 12)))),
     }
 
+    has_own_sl_tp = str(strategy_id).startswith(("ai_dsl_", "pack_", "01_", "02_", "03_"))
+
     sl_raw = dict(raw.get("sl_rule") or {})
-    sl_mode = str(sl_raw.get("sl_mode") or "ATR_MULT").upper()
+    default_sl_mode = "FIXED_R_FROM_INVALIDATION" if has_own_sl_tp else "ATR_MULT"
+    sl_mode = str(sl_raw.get("sl_mode") or default_sl_mode).upper()
     if sl_mode not in VALID_SL_MODES:
-        sl_mode = "ATR_MULT"
+        sl_mode = default_sl_mode
+    default_buf = 0.0 if sl_mode == "FIXED_R_FROM_INVALIDATION" else 0.20
     sl_rule = {
         "sl_mode": sl_mode,
         "atr_tf": str(sl_raw.get("atr_tf") or signal_tf).upper(),
         "atr_mult": round(max(0.8, min(3.5, float(sl_raw.get("atr_mult", 1.5)))), 3),
-        "sl_buffer_atr": round(max(0.05, min(0.8, float(sl_raw.get("sl_buffer_atr", 0.20)))), 3),
+        "sl_buffer_atr": round(max(0.0, min(0.8, float(sl_raw.get("sl_buffer_atr", default_buf)))), 3),
     }
 
     tp_raw = dict(raw.get("tp_rule") or {})
-    tp_mode = str(tp_raw.get("tp_mode") or "FIXED_R").upper()
+    default_tp_mode = "STRATEGY" if has_own_sl_tp else "FIXED_R"
+    tp_mode = str(tp_raw.get("tp_mode") or default_tp_mode).upper()
     if tp_mode not in VALID_TP_MODES:
-        tp_mode = "FIXED_R"
+        tp_mode = default_tp_mode
     tp1_r = round(max(1.0, min(4.0, float(tp_raw.get("tp1_r", 1.5)))), 3)
     tp2_r = round(max(tp1_r + 0.3, min(6.0, float(tp_raw.get("tp2_r", max(2.5, tp1_r + 1.0))))), 3)
     raw_partial = int(tp_raw.get("partial_pct_at_tp1", 70))
@@ -372,13 +377,14 @@ def coerce_proposal_to_combination_spec(
     trail_mode = str(ex_raw.get("trail_mode") or "HWM_TIERS").upper()
     if trail_mode not in VALID_TRAIL_MODES:
         trail_mode = "HWM_TIERS"
+    default_wknd = False if has_own_sl_tp else True
     exit_profile: Dict[str, Any] = {
         "trail_mode": trail_mode,
         "be_trigger_r": round(max(0.3, min(1.5, float(ex_raw.get("be_trigger_r", 0.60)))), 3),
         "be_offset_r": round(max(0.0, min(0.3, float(ex_raw.get("be_offset_r", 0.05)))), 3),
         "partial_pct_at_tp1": partial_pct,
         "time_stop_bars": max(0, min(200, int(ex_raw.get("time_stop_bars", 0)))),
-        "weekend_triple_swap_exit": bool(ex_raw.get("weekend_triple_swap_exit", True)),
+        "weekend_triple_swap_exit": bool(ex_raw.get("weekend_triple_swap_exit", default_wknd)),
     }
     if trail_mode == "ATR_CHANDELIER":
         exit_profile["chandelier_atr_mult"] = round(
@@ -2126,17 +2132,17 @@ def _dsl_spec_to_combination_spec(dsl_spec: SetupDSLSpec, family_id: str) -> Com
             "limit_ttl_bars": 12,
         },
         sl_rule={
-            "sl_mode": sl.sl_mode,
+            "sl_mode": "FIXED_R_FROM_INVALIDATION",
             "atr_tf": dsl_spec.signal_tf,
             "atr_mult": float(sl.atr_mult),
-            "sl_buffer_atr": float(sl.sl_buffer_atr),
+            "sl_buffer_atr": 0.0,
         },
         tp_rule={
-            "tp_mode": tp.tp_mode,
+            "tp_mode": ("SWING_TARGET" if tp.tp_mode == "SWING_TARGET" else "STRATEGY"),
             "tp1_r": float(tp.tp1_r),
             "tp2_r": float(tp.tp2_r),
             "partial_pct_at_tp1": int(tp.partial_pct_at_tp1),
-            # SWING_TARGET-only keys (omitted otherwise so FIXED_R combo hashes are unchanged)
+            # SWING_TARGET-only keys (omitted otherwise so combo hashes stay clean)
             **(
                 {"swing_target_lookback": int(tp.swing_target_lookback), "swing_tf": dsl_spec.signal_tf}
                 if tp.tp_mode == "SWING_TARGET"
@@ -2150,7 +2156,7 @@ def _dsl_spec_to_combination_spec(dsl_spec: SetupDSLSpec, family_id: str) -> Com
             "partial_pct_at_tp1": int(tp.partial_pct_at_tp1),
             "chandelier_atr_mult": float(ex.chandelier_atr_mult),
             "time_stop_bars": int(ex.time_stop_bars),
-            "weekend_triple_swap_exit": bool(ex.weekend_triple_swap_exit),
+            "weekend_triple_swap_exit": False,
         },
         regime_filter={"regime": "ANY", "vol_pct_min": 0.0, "vol_pct_max": 100.0},
     )

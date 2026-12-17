@@ -204,3 +204,27 @@ def test_factory_honors_strategy_sl_and_tp_parity():
     assert abs((tr["entry_price"] - tr["sl"]) - 10.0) < 0.05
     assert abs((tr["tp1"] - tr["entry_price"]) - 15.0) < 0.05
     assert abs((tr["tp2"] - tr["entry_price"]) - 30.0) < 0.05
+
+
+def test_coerce_defaults_strategy_tp_and_no_24h_stop_for_dsl_only():
+    from backend.app.strategy_factory.strategy_generator import coerce_proposal_to_combination_spec
+
+    dsl_spec, _, _ = coerce_proposal_to_combination_spec(
+        {"strategy_id": "ai_dsl_abc1234567", "symbol": "GOLD#", "signal_tf": "H1"},
+        fallback_symbol="GOLD#",
+        fallback_setup="ai_dsl_abc1234567",
+        fallback_tf="H1",
+    )
+    assert dsl_spec.sl_rule["sl_mode"] == "FIXED_R_FROM_INVALIDATION"
+    assert dsl_spec.tp_rule["tp_mode"] == "STRATEGY"
+    assert dsl_spec.exit_profile["weekend_triple_swap_exit"] is False
+
+    builtin_spec, _, _ = coerce_proposal_to_combination_spec(
+        {"strategy_id": "ema_pullback_v1", "symbol": "GOLD#", "signal_tf": "H1"},
+        fallback_symbol="GOLD#",
+        fallback_setup="ema_pullback_v1",
+        fallback_tf="H1",
+    )
+    assert builtin_spec.sl_rule["sl_mode"] == "ATR_MULT"
+    assert builtin_spec.tp_rule["tp_mode"] == "FIXED_R"
+    assert builtin_spec.exit_profile["weekend_triple_swap_exit"] is True
