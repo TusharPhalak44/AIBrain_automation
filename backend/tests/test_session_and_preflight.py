@@ -232,7 +232,7 @@ def test_coerce_defaults_strategy_tp_and_no_24h_stop_for_dsl_only():
 
 def test_wallet_probation_tier_promote_and_retire(db_session):
     from decimal import Decimal
-    from backend.app.db.models import TradeLedger
+    from backend.app.db.models import Combination, TradeLedger
     from backend.app.strategy_factory.strategy_wallet import (
         add_probation_strategy_to_wallet,
         evaluate_wallet_demo_retirement,
@@ -244,9 +244,16 @@ def test_wallet_probation_tier_promote_and_retire(db_session):
     assert is_probation_eligible(wf_pf=1.10, wf_exp_r=0.16, wf_dd_pct=3.7, fail_reasons=["WF_OOS_CI_NOT_POSITIVE"]) is False
     assert is_probation_eligible(wf_pf=1.27, wf_exp_r=0.16, wf_dd_pct=12.0, fail_reasons=["WF_OOS_CI_NOT_POSITIVE"]) is False
 
+    c1 = Combination(combo_hash="prob_combo_hash_1", strategy_id="01_gold_m15_london_asian_breakout", symbol="GOLD#", signal_tf="M15", trigger_tf="M15", spec_json="{}")
+    c2 = Combination(combo_hash="prob_combo_hash_2", strategy_id="crypto_volatility_squeeze_v1", symbol="GOLD#", signal_tf="H1", trigger_tf="H1", spec_json="{}")
+    db_session.add_all([c1, c2])
+    db_session.commit()
+    db_session.refresh(c1)
+    db_session.refresh(c2)
+
     w = add_probation_strategy_to_wallet(
         db_session,
-        combination_id=9001,
+        combination_id=c1.id,
         proposal_id=None,
         symbol="GOLD#",
         timeframe="M15",
@@ -281,7 +288,7 @@ def test_wallet_probation_tier_promote_and_retire(db_session):
                 tp1_price=Decimal("2615.0"),
                 tp2_price=Decimal("2630.0"),
                 r_multiple=Decimal("0.80"),
-                combination_id=9001,
+                combination_id=c1.id,
             )
         )
     db_session.commit()
@@ -294,7 +301,7 @@ def test_wallet_probation_tier_promote_and_retire(db_session):
     # Separate PROBATION row with 20 losing DEMO trades -> auto-retire
     w2 = add_probation_strategy_to_wallet(
         db_session,
-        combination_id=9002,
+        combination_id=c2.id,
         proposal_id=None,
         symbol="GOLD#",
         timeframe="H1",
@@ -321,7 +328,7 @@ def test_wallet_probation_tier_promote_and_retire(db_session):
                 tp1_price=Decimal("2615.0"),
                 tp2_price=Decimal("2630.0"),
                 r_multiple=Decimal("-0.30"),
-                combination_id=9002,
+                combination_id=c2.id,
             )
         )
     db_session.commit()
