@@ -715,7 +715,8 @@ class GeminiSupervisor:
                         response_mime_type="application/json",
                         response_schema=ScreenVerdictSchema,
                         temperature=0.1,
-                        max_output_tokens=160,
+                        max_output_tokens=512,
+                        thinking_config=types.ThinkingConfig(thinking_budget=0),
                     ),
                 ),
                 timeout=timeout_sec,
@@ -741,7 +742,49 @@ class GeminiSupervisor:
                     "latency_ms": latency_ms,
                     "error": "EMPTY_SCREEN_RESPONSE",
                 }
-            parsed = ScreenVerdictSchema(**json.loads(resp.text))
+            def _parse_screen_payload(text: str) -> Dict[str, Any]:
+                raw_text = (text or "").strip()
+                try:
+                    payload = json.loads(raw_text)
+                except json.JSONDecodeError:
+                    start = raw_text.find("{")
+                    end = raw_text.rfind("}")
+                    if start < 0 or end <= start:
+                        raise
+                    payload = json.loads(raw_text[start : end + 1])
+                if not isinstance(payload, dict):
+                    raise ValueError("SCREEN_JSON_NOT_OBJECT")
+                return payload
+
+            try:
+                payload = _parse_screen_payload(resp.text or "")
+            except Exception:
+                # Some Flash responses ignore the schema and wrap prose; retry once without schema.
+                resp = await asyncio.wait_for(
+                    client.aio.models.generate_content(
+                        model=screen_model,
+                        contents=prompt,
+                        config=types.GenerateContentConfig(
+                            response_mime_type="application/json",
+                            temperature=0.1,
+                            max_output_tokens=512,
+                            thinking_config=types.ThinkingConfig(thinking_budget=0),
+                        ),
+                    ),
+                    timeout=timeout_sec,
+                )
+                ledger = record_gemini_usage(
+                    db=db,
+                    model_id=screen_model,
+                    call_purpose=call_purpose,
+                    response=resp,
+                    latency_ms=int((time.perf_counter() - t0) * 1000),
+                    symbol=packet.symbol,
+                    account_type=account_type,
+                )
+                tokens_used = int(ledger.total_tokens) if ledger else tokens_used
+                payload = _parse_screen_payload(resp.text or "")
+            parsed = ScreenVerdictSchema(**payload)
             bias_clean = (parsed.bias or "NEUTRAL").strip().upper()
             if bias_clean not in ("BULLISH", "BEARISH", "NEUTRAL"):
                 bias_clean = "NEUTRAL"
