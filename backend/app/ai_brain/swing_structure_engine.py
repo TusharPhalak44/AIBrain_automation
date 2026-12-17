@@ -304,15 +304,19 @@ def check_htf_counter_trend_gate(
     proposed_direction: str,
     htf_bias: str,
     setup_archetype: str = "NONE",
+    mode: str = "SCALP",
 ) -> Tuple[bool, str]:
-    """Deterministic BLOCK_HTF_COUNTER_TREND gate (allows explicit RANGE_EXTREME_FADE only if NEUTRAL)."""
+    """Deterministic BLOCK_HTF_COUNTER_TREND gate (allows RANGE_EXTREME_FADE, or SWING at 50% risk on NEUTRAL)."""
     bias = (htf_bias or "NEUTRAL_WAIT").upper()
     dir_u = (proposed_direction or "").upper()
     arch_u = (setup_archetype or "NONE").upper()
+    mode_u = (mode or "SCALP").upper()
 
     if bias in ("NEUTRAL_WAIT", "NEUTRAL"):
         if arch_u == "RANGE_EXTREME_FADE":
             return True, "ALLOWED_RANGE_EXTREME_FADE"
+        if mode_u == "SWING":
+            return True, "HTF_NEUTRAL_HALF"
         return False, f"BLOCK_HTF_COUNTER_TREND: {symbol} {dir_u} blocked — HTF bias is {bias}."
     if dir_u == "BUY" and bias not in ("ONLY_BUY", "BULLISH"):
         return False, f"BLOCK_HTF_COUNTER_TREND: {symbol} BUY blocked under {bias}."

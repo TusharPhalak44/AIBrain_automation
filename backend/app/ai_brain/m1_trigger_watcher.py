@@ -73,7 +73,10 @@ def evaluate_m1_trigger(
         if (not is_buy) and bias_u in ("BULLISH", "ONLY_BUY"):
             return {"action": "INVALIDATED", "reason": f"HTF bias flipped to {bias_u} against SELL plan."}
         if bias_u in ("NEUTRAL", "NEUTRAL_WAIT") and arch != "RANGE_EXTREME_FADE":
-            return {"action": "INVALIDATED", "reason": f"HTF bias degraded to {bias_u}."}
+            plan_mode_u = str(getattr(plan, "mode", "SCALP") or "SCALP").upper()
+            if plan_mode_u != "SWING":
+                return {"action": "INVALIDATED", "reason": f"HTF bias degraded to {bias_u}."}
+            # SWING allowed on HTF NEUTRAL (not opposing) at 50% risk if M15 structure + trigger pass (HTF_NEUTRAL_HALF)
 
     if df_m1 is None or len(df_m1) < 12:
         return {"action": "WAIT", "reason": "Insufficient M1 bars (<12)."}

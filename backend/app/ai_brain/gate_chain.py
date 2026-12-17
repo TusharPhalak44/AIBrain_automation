@@ -462,6 +462,11 @@ class GateChain:
             clamped_mult = clamp_adaptive_risk_multiplier(risk_multiplier)
             if clamped_mult <= 0.0:
                 return _fail("RISK_ENGINE", "ADAPTIVE_RISK_PAUSED", "Adaptive risk multiplier is 0.0 (paused).")
+            _htf_is_neutral = str(candidate.htf_consensus or candidate.htf_bias or "NEUTRAL").upper() in ("NEUTRAL", "NEUTRAL_WAIT")
+            if mode == "SWING" and _htf_is_neutral:
+                clamped_mult = clamped_mult * 0.50
+                ctx["htf_neutral_half"] = True
+                logger.info(f"[HTF_NEUTRAL_HALF] {symbol} SWING {direction}: applying 50% risk multiplier (eff_mult={clamped_mult:.3f})")
             eff_risk_pct = float(candidate.risk_pct) * clamped_mult
             eff_max_dollar = min(max_dollar_risk, max_dollar_risk * clamped_mult)
 
@@ -503,17 +508,24 @@ class GateChain:
                     return res
 
         def _run_htf() -> Optional[GateResult]:
+            _cons_u = str(candidate.htf_consensus or "NEUTRAL").upper()
+            _is_swing_neutral = (mode == "SWING" and _cons_u in ("NEUTRAL", "NEUTRAL_WAIT"))
             if capabilities.check_htf_consensus_non_neutral:
-                if str(candidate.htf_consensus or "NEUTRAL").upper() == "NEUTRAL":
+                if _cons_u == "NEUTRAL" and not _is_swing_neutral:
                     return _fail("HTF_CONSENSUS", "BLOCKED_HTF_COUNTER_TREND", "HTF H4/H2/H1 consensus is NEUTRAL")
             if capabilities.check_htf_counter_trend:
                 bias_in = candidate.htf_bias if candidate.htf_bias else candidate.htf_consensus
                 htf_ok, htf_msg = check_htf_counter_trend_gate(
-                    symbol, direction, bias_in, setup_archetype=candidate.setup_archetype or "NONE"
+                    symbol, direction, bias_in, setup_archetype=candidate.setup_archetype or "NONE", mode=mode
                 )
                 if not htf_ok:
                     return _fail("HTF_COUNTER_TREND", "BLOCKED_HTF_COUNTER_TREND", htf_msg)
-                gates_passed.append("HTF_LOCK")
+                if htf_msg == "HTF_NEUTRAL_HALF" or _is_swing_neutral:
+                    ctx["htf_neutral_half"] = True
+                    gates_passed.append("HTF_NEUTRAL_HALF")
+                    logger.info(f"[HTF_NEUTRAL_HALF] {symbol} SWING {direction} allowed on NEUTRAL HTF at 50% risk.")
+                else:
+                    gates_passed.append("HTF_LOCK")
             return None
 
         def _run_friday() -> Optional[GateResult]:
