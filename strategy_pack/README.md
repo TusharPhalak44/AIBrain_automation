@@ -18,10 +18,10 @@ using in-sample results only; OOS was then run once to check them.
 | 1 | validated/01_gold_m15_london_asian_breakout | GOLD# M15 | 37 | 1.40 | +0.28R | 20 | 30% | 1.22 | +0.16R |
 | 2 | validated/02_gold_h1_ema20_trend_pullback | GOLD# H1 | 99 | 1.17 | +0.13R | 31 | 39% | 1.84 | +0.53R |
 | 3 | validated/03_gold_h1_donchian_trend_breakout | GOLD# H1 | 135 | 1.21 | +0.15R | 62 | 32% | 1.38 | +0.27R |
-| 4 | validated/04_silver_h1_ema20_trend_pullback | SILVER# H1 | 78 | 1.62 | +0.41R | 31 | 32% | 1.26 | +0.19R |
-| 5 | validated/05_silver_h1_donchian_trend_breakout | SILVER# H1 | 129 | 1.62 | +0.41R | 42 | 29% | 1.07 | +0.06R |
-| 6 | validated/06_usdcad_h1_ema20_trend_pullback | USDCAD# H1 | 88 | 1.74 | +0.49R | 38 | 39% | 1.41 | +0.30R |
-| 7 | validated/07_usdcad_h1_donchian_trend_breakout | USDCAD# H1 | 122 | 1.19 | +0.15R | 65 | 38% | 1.53 | +0.38R |
+| 4 | retired/04_silver_h1_ema20_trend_pullback | SILVER# H1 | 138 | 0.81 | −0.13R | — | — | — | RETIRED (3y IS PF 0.81 < 1.0) |
+| 5 | retired/05_silver_h1_donchian_trend_breakout | SILVER# H1 | 226 | 0.85 | −0.10R | — | — | — | RETIRED (3y IS PF 0.85 < 1.0) |
+| 6 | retired/06_usdcad_h1_ema20_trend_pullback | USDCAD# H1 | 217 | 0.68 | −0.22R | — | — | — | RETIRED (3y IS PF 0.68 < 1.0) |
+| 7 | retired/07_usdcad_h1_donchian_trend_breakout | USDCAD# H1 | 302 | 0.76 | −0.17R | — | — | — | RETIRED (3y IS PF 0.76 < 1.0) |
 | 8 | experimental/08_btcusd_h1_donchian_trend_breakout | BTCUSD# H1 | 141 | 1.19 | +0.10R | 68 | 16% | 0.92 | −0.05R |
 | 9 | experimental/09_ethusd_h1_trend_rsi_pullback | ETHUSD# H1 | 81 | 1.24 | +0.16R | 25 | 20% | 0.71 | −0.23R |
 | 10 | experimental/10_usdjpy_h1_donchian_atr_expansion | USDJPY# H1 | 87 | 1.13 | +0.10R | 33 | 24% | 0.82 | −0.15R |
