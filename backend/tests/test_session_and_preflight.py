@@ -679,6 +679,14 @@ def test_wait_radar_plan_rechecks_dealing_range_spread_and_rr_at_trigger(db_sess
     db_session.commit()
     db_session.refresh(plan)
 
+    # Session matrix is wall-clock dependent; this test isolates trigger-time dealing-range/spread/RR gates.
+    from unittest.mock import patch
+    session_ok = patch(
+        "backend.app.ai_brain.gate_chain.check_session_compatibility",
+        return_value={"allowed": True, "reason": "TEST_SESSION_OPEN"},
+    )
+    session_ok.start()
+
     # 1. Dealing range > 85% MUST block BUY at trigger time (no bypass for WAIT+radar plans)
     r_dr = asyncio.run(
         scheduler.validate_and_dispatch_plan(
@@ -735,6 +743,7 @@ def test_wait_radar_plan_rechecks_dealing_range_spread_and_rr_at_trigger(db_sess
     )
     assert r_rr["dispatched"] is False
     assert "GEOMETRY" in str(r_rr["status"]).upper() or "R:R" in str(r_rr.get("reason", ""))
+    session_ok.stop()
 
 
 def test_probation_pack_adapter_and_lifecycle_hydration(db_session):
