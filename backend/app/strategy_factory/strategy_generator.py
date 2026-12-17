@@ -301,7 +301,8 @@ def coerce_proposal_to_combination_spec(
             raise ValueError(msg)
 
     strategy_id = str(raw.get("strategy_id") or raw.get("setup_type") or fallback_setup).strip()
-    if not custom_code and strategy_id not in available_ids:
+    is_dsl_or_pack = strategy_id.startswith(("ai_dsl_", "pack_", "01_", "02_", "03_"))
+    if not custom_code and not is_dsl_or_pack and strategy_id not in available_ids:
         strategy_id = fallback_setup if fallback_setup in available_ids else "liquidity_sweep_fvg_v1"
 
     if custom_code:
@@ -309,9 +310,11 @@ def coerce_proposal_to_combination_spec(
         if not strategy_id.startswith("ai_custom_"):
             code_sig = hashlib.sha256(str(custom_code).encode("utf-8")).hexdigest()[:10]
             strategy_id = f"ai_custom_{code_sig}"
-    else:
+    elif strategy_id in available_ids:
         strat = get_strategy(strategy_id)
         validated_params = validate_strategy_params(strat.params_schema, raw.get("strategy_params") or {})
+    else:
+        validated_params = dict(raw.get("strategy_params") or {})
 
     symbol = str(raw.get("symbol") or fallback_symbol).strip().upper()
     signal_tf = str(raw.get("signal_tf") or raw.get("timeframe") or fallback_tf).strip().upper()
