@@ -146,11 +146,31 @@ def evaluate_m1_trigger(
     # (b) M1 CHOCH: close breaks prior 5-bar micro-swing high (BUY) or low (SELL) with directional body
     prior5 = bars.iloc[-6:-1]
     if is_buy:
-        micro_high = float(prior5["high"].max())
-        choch_ok = bool(c > micro_high and dir_close_ok and body_pct >= 0.50)
+        micro_level = float(prior5["high"].max())
+        choch_ok = bool(c > micro_level and dir_close_ok and body_pct >= 0.50)
     else:
-        micro_low = float(prior5["low"].min())
-        choch_ok = bool(c < micro_low and dir_close_ok and body_pct >= 0.50)
+        micro_level = float(prior5["low"].min())
+        choch_ok = bool(c < micro_level and dir_close_ok and body_pct >= 0.50)
+
+    diagnostics = {
+        "in_zone": True,
+        "close": round(c, 6),
+        "zone_low": round(zone_low, 6),
+        "zone_high": round(zone_high, 6),
+        "trig_type": trig_type,
+        "dir_close_ok": bool(dir_close_ok),
+        "body_pct": round(body_pct, 3),
+        "body_thresh_sweep": 0.55,
+        "body_thresh_choch": 0.50,
+        "wick_pct": round(wick_pct, 3),
+        "wick_thresh": 0.50,
+        "has_sweep": bool(has_sweep),
+        "sweep_disp_ok": bool(sweep_disp_ok),
+        "micro_level": round(micro_level, 6),
+        "choch_ok": bool(choch_ok),
+        "spread": int(current_spread_points),
+        "max_spread": int(max_spread_points),
+    }
 
     fired = False
     matched_label = ""
@@ -169,6 +189,7 @@ def evaluate_m1_trigger(
             "action": "WAIT",
             "reason": f"In zone [{zone_low}, {zone_high}], waiting for {trig_type} on M1 close.",
             "bar_time": bar_time,
+            "diagnostics": diagnostics,
         }
 
     return {
@@ -177,6 +198,7 @@ def evaluate_m1_trigger(
         "trigger_price": c,
         "bar_time": bar_time,
         "reason": f"{matched_label} confirmed on closed M1 bar at {c}.",
+        "diagnostics": diagnostics,
     }
 
 
@@ -322,6 +344,15 @@ class M1TriggerWatcher:
                 self._last_m1_bar_time[dedupe_key] = df_m1.iloc[-2]["time"]
 
             action = ev["action"]
+            _diag = ev.get("diagnostics")
+            if _diag and _diag.get("in_zone") and action == "WAIT":
+                logger.info(
+                    f"[M1_ZONE_FUNNEL] Plan #{plan.id} {sym} {plan.mode} {plan.direction} bar={ev.get('bar_time')} "
+                    f"close={_diag['close']} dir_ok={_diag['dir_close_ok']} "
+                    f"body={_diag['body_pct']:.2f}>=0.50/0.55 wick={_diag['wick_pct']:.2f}>=0.50 "
+                    f"sweep={_diag['has_sweep']} choch={_diag['choch_ok']}(lvl={_diag['micro_level']}) "
+                    f"sp={_diag['spread']}/{_diag['max_spread']} dispatch_called=False"
+                )
             if action == "EXPIRED":
                 plan.status = "EXPIRED"
                 plan.invalidation_reason = ev["reason"]
@@ -333,10 +364,16 @@ class M1TriggerWatcher:
                 db.commit()
                 outcomes.append({"plan_id": plan.id, "symbol": sym, "status": "INVALIDATED", "reason": ev["reason"]})
             elif action == "TRIGGER":
-                # Recompute live M15 targets at trigger price
+                # Recompute live M15 + H1/H4 targets at trigger price (H1/H4 required for SWING & runner TP2)
                 df_m15 = sym_dfs.get("M15")
                 if df_m15 is None:
                     df_m15 = await market_packet_compiler.fetch_timeframe_bars(sym, "M15", count=120)
+                df_h1 = sym_dfs.get("H1")
+                if df_h1 is None:
+                    df_h1 = await market_packet_compiler.fetch_timeframe_bars(sym, "H1", count=120)
+                df_h4 = sym_dfs.get("H4")
+                if df_h4 is None:
+                    df_h4 = await market_packet_compiler.fetch_timeframe_bars(sym, "H4", count=80)
                 df_d1 = sym_dfs.get("D1")
                 if df_d1 is None:
                     df_d1 = await market_packet_compiler.fetch_timeframe_bars(sym, "D1", count=30)
@@ -364,12 +401,18 @@ class M1TriggerWatcher:
                     df_m15=df_m15,
                     df_m1=df_m1,
                     df_d1=df_d1,
+                    df_h1=df_h1,
+                    df_h4=df_h4,
                     exclude_forming=True,
                     spread_price=trig_spread_price,
                     max_atr_mult_n=cap_n,
                     sl_mode=_sl_mode or "M15_STRUCTURE",
                 )
                 if not sh.get("valid_target", True):
+                    logger.info(
+                        f"[M1_ZONE_FUNNEL] Plan #{plan.id} {sym} {plan.mode} {plan.direction} "
+                        f"TRIGGERED_BUT_INVALID_TARGET dispatch_called=False reason={sh.get('rejection_reason')}"
+                    )
                     plan.status = "INVALIDATED"
                     plan.invalidation_reason = sh.get("rejection_reason") or "M15 target R:R invalidated at trigger."
                     db.commit()

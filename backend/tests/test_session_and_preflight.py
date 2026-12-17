@@ -384,3 +384,93 @@ def test_rr_floors_in_prompts_and_auto_repair():
     )
     assert f"{MIN_TP1_RR_SCALP:.2f}" in p1 and f"{MIN_TP1_RR_SWING:.2f}" in p1
     assert f"{MIN_TP1_RR_SCALP:.2f}" in p2 and f"{MIN_TP1_RR_SWING:.2f}" in p2
+
+
+def test_m1_trigger_funnel_diagnostics_and_htf_targets_passed(db_session, monkeypatch):
+    import asyncio
+    from datetime import datetime, timedelta, timezone
+    from decimal import Decimal
+    import pandas as pd
+    from backend.app.ai_brain import m1_trigger_watcher as mtw
+    from backend.app.db.models import TradePlan
+
+    now = datetime.now(timezone.utc)
+    plan = TradePlan(
+        symbol="GOLD#",
+        mode="SWING",
+        direction="BUY",
+        status="ARMED",
+        zone_low=Decimal("2600.0"),
+        zone_high=Decimal("2610.0"),
+        invalidation_price=Decimal("2590.0"),
+        required_trigger_type="M1_ANY",
+        htf_bias_consensus="BULLISH",
+        expires_at_utc=now + timedelta(hours=6),
+    )
+    db_session.add(plan)
+    db_session.commit()
+    db_session.refresh(plan)
+
+    # 20 bars: prior 5 highs at 2604.0, closed bar (-2) breaks above 2604.0 inside zone [2600, 2610] with strong bullish body
+    times = [now - timedelta(minutes=20 - i) for i in range(20)]
+    rows = []
+    for i, t in enumerate(times):
+        if i == 18:  # closed trigger bar
+            rows.append({"time": t, "open": 2602.0, "high": 2608.0, "low": 2601.5, "close": 2607.5, "tick_volume": 100, "spread": 10})
+        elif i == 19:  # forming bar
+            rows.append({"time": t, "open": 2607.5, "high": 2608.0, "low": 2607.0, "close": 2607.6, "tick_volume": 20, "spread": 10})
+        else:
+            rows.append({"time": t, "open": 2602.0, "high": 2604.0, "low": 2601.0, "close": 2602.5, "tick_volume": 80, "spread": 10})
+    df_m1 = pd.DataFrame(rows)
+
+    ev = mtw.evaluate_m1_trigger(
+        plan=plan,
+        df_m1=df_m1,
+        current_spread_points=10,
+        max_spread_points=80,
+        news_blackout_active=False,
+        current_htf_bias="BULLISH",
+        now_dt=now,
+        exclude_forming=True,
+    )
+    assert ev["action"] == "TRIGGER"
+    assert ev["diagnostics"]["in_zone"] is True
+    assert ev["diagnostics"]["choch_ok"] is True
+    assert ev["diagnostics"]["body_pct"] >= 0.50
+
+    captured = {}
+
+    def _fake_targets(**kwargs):
+        captured["df_h1"] = kwargs.get("df_h1")
+        captured["df_h4"] = kwargs.get("df_h4")
+        return {
+            "valid_target": True,
+            "candidate_sl": 2595.0,
+            "candidate_tp1": 2625.0,
+            "candidate_tp2": 2645.0,
+            "m15_atr_14": 5.0,
+        }
+
+    async def _fake_dispatch(**kwargs):
+        captured["dispatched"] = True
+        return {"status": "DISPATCHED", "dispatched": True}
+
+    from backend.app.ai_brain import scheduler as sched_mod
+    from backend.app.ai_brain import swing_structure_engine as sse
+    monkeypatch.setattr(sse, "compute_short_horizon_targets", _fake_targets)
+    monkeypatch.setattr(sse, "compute_htf_bias_consensus", lambda **kw: {"consensus": "BULLISH"})
+    monkeypatch.setattr(sched_mod.scheduler, "validate_and_dispatch_plan", _fake_dispatch)
+
+    df_h1 = df_m1.copy()
+    df_h4 = df_m1.copy()
+    watcher = mtw.M1TriggerWatcher()
+    asyncio.run(
+        watcher.check_armed_plans(
+            db=db_session,
+            custom_dfs_by_symbol={"GOLD#": {"M1": df_m1, "M15": df_m1, "H1": df_h1, "H4": df_h4, "D1": df_m1}},
+        )
+    )
+    assert captured.get("df_h1") is df_h1
+    assert captured.get("df_h4") is df_h4
+    assert captured.get("dispatched") is True
+
