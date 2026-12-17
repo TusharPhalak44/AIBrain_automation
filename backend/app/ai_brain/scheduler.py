@@ -185,6 +185,7 @@ class LiveIntervalScheduler:
         m15_bar_time: Optional[Any],
         htf_consensus: str,
         dealing_range_pct: Optional[float] = None,
+        mode: Optional[str] = None,
     ) -> Tuple[bool, Optional[str]]:
         """
         Phase 6.4 Gemini Cost/Latency Control (no billing UI):
@@ -205,7 +206,8 @@ class LiveIntervalScheduler:
                 dealing_range_pct is not None
                 and (float(dealing_range_pct) <= 15.0 or float(dealing_range_pct) >= 85.0)
             )
-            if not is_range_fade:
+            is_swing_mode = str(mode or "").upper() == "SWING"
+            if not is_range_fade and not is_swing_mode:
                 self._gemini_counters["skipped_neutral_htf"] += 1
                 return True, f"HTF consensus NEUTRAL on {sym_key} (not a range-fade extreme); Gemini call skipped"
 
@@ -1414,6 +1416,7 @@ class LiveIntervalScheduler:
                     m15_bar_time=candle_time,
                     htf_consensus=_htf_cons_64,
                     dealing_range_pct=_sh_64.get("dealing_range_pct"),
+                    mode=check_mode,
                 )
                 if _skip_gem:
                     logger.info(f"[GEMINI_SKIP] {symbol}: {_skip_reason}")
@@ -1510,19 +1513,48 @@ class LiveIntervalScheduler:
                 return report
 
             # Phase 1.3 Stage A: Arm deterministic M1 TradePlan when Gemini outputs PRE_TRIGGER
-            if report and report.decision == "PRE_TRIGGER" and exec_mode in ("AUTO", "COPILOT"):
+            # OR when Gemini outputs WAIT with a valid directional pullback radar_setup (upcoming_setup_json).
+            _raw_out_arm = (json.loads(report.raw_snapshot_json).get("output") if (report and report.raw_snapshot_json) else {}) or {}
+            _up_d_arm = json.loads(report.upcoming_setup_json) if (report and report.upcoming_setup_json) else {}
+            _watch_bias_arm = str(_up_d_arm.get("watch_bias") or "").upper()
+            _has_directional_radar = bool(
+                report
+                and report.decision == "WAIT"
+                and _watch_bias_arm in ("BULLISH_WATCH", "BEARISH_WATCH")
+                and _up_d_arm.get("trigger_zone_low")
+                and _up_d_arm.get("trigger_zone_high")
+                and (_up_d_arm.get("invalidation_price") or _up_d_arm.get("invalidation_level"))
+            )
+            if report and (report.decision == "PRE_TRIGGER" or _has_directional_radar) and exec_mode in ("AUTO", "COPILOT"):
                 try:
-                    raw_out = (json.loads(report.raw_snapshot_json).get("output") if report.raw_snapshot_json else {}) or {}
-                    up_d = json.loads(report.upcoming_setup_json) if report.upcoming_setup_json else {}
+                    raw_out = _raw_out_arm
+                    up_d = _up_d_arm
                     z_low = raw_out.get("plan_zone_low") or up_d.get("trigger_zone_low")
                     z_high = raw_out.get("plan_zone_high") or up_d.get("trigger_zone_high")
-                    p_inval = raw_out.get("plan_invalidation") or up_d.get("invalidation_price") or (float(report.stop_loss) if report.stop_loss else None)
-                    p_dir = (raw_out.get("direction") or ("BUY" if (p_inval and z_low and float(p_inval) < float(z_low)) else "SELL")).upper()
-                    if z_low and z_high and p_inval and p_dir in ("BUY", "SELL"):
-                        ttl_m = int(raw_out.get("plan_ttl_minutes") or 90)
-                        plan_mode = (raw_out.get("trade_style") or check_mode).upper()
+                    p_inval = (
+                        raw_out.get("plan_invalidation")
+                        or up_d.get("invalidation_price")
+                        or up_d.get("invalidation_level")
+                        or (float(report.stop_loss) if report.stop_loss else None)
+                    )
+                    if _has_directional_radar and not raw_out.get("direction"):
+                        p_dir = "BUY" if _watch_bias_arm == "BULLISH_WATCH" else "SELL"
+                    else:
+                        p_dir = (raw_out.get("direction") or ("BUY" if (p_inval and z_low and float(p_inval) < float(z_low)) else "SELL")).upper()
+                    _geom_ok = bool(
+                        z_low and z_high and p_inval and p_dir in ("BUY", "SELL")
+                        and (
+                            (p_dir == "BUY" and float(p_inval) < min(float(z_low), float(z_high)))
+                            or (p_dir == "SELL" and float(p_inval) > max(float(z_low), float(z_high)))
+                        )
+                    )
+                    if _geom_ok:
+                        ttl_m = int(raw_out.get("plan_ttl_minutes") or (180 if _has_directional_radar else 90))
+                        plan_mode = (raw_out.get("trade_style") or up_d.get("trade_style") or up_d.get("setup_mode") or check_mode).upper()
+                        if plan_mode not in ("SCALP", "SWING"):
+                            plan_mode = check_mode.upper() if check_mode.upper() in ("SCALP", "SWING") else "SCALP"
                         if plan_mode == "SWING":
-                            ttl_m = max(ttl_m, 60)
+                            ttl_m = max(ttl_m, 180 if _has_directional_radar else 60)
                         new_mid = (float(z_low) + float(z_high)) / 2.0
                         m15_atr_val = float(getattr(packet, "ltf_atr", 0.0) or 0.0)
                         existing_same = (
@@ -1557,6 +1589,9 @@ class LiveIntervalScheduler:
                             )
                         sh_json = json.dumps(getattr(packet, "short_horizon_targets", None) or {})
                         htf_c = (getattr(packet, "htf_bias_consensus", None) or {}).get("consensus", "NEUTRAL")
+                        _cand_sl = report.stop_loss or (Decimal(str(up_d["planned_sl"])) if up_d.get("planned_sl") else None)
+                        _cand_tp1 = report.tp1 or (Decimal(str(up_d["planned_tp1"])) if up_d.get("planned_tp1") else None)
+                        _cand_tp2 = report.tp2 or (Decimal(str(up_d["planned_tp2"])) if up_d.get("planned_tp2") else None)
                         new_plan = TradePlan(
                             account_type=active_account.upper(),
                             symbol=symbol,
@@ -1566,10 +1601,10 @@ class LiveIntervalScheduler:
                             zone_low=Decimal(str(min(float(z_low), float(z_high)))),
                             zone_high=Decimal(str(max(float(z_low), float(z_high)))),
                             invalidation_price=Decimal(str(float(p_inval))),
-                            required_trigger_type=str(raw_out.get("required_m1_trigger_type") or "M1_SWEEP_DISPLACEMENT"),
-                            candidate_sl=report.stop_loss,
-                            candidate_tp1=report.tp1,
-                            candidate_tp2=report.tp2,
+                            required_trigger_type=str(raw_out.get("required_m1_trigger_type") or "M1_ANY"),
+                            candidate_sl=_cand_sl,
+                            candidate_tp1=_cand_tp1,
+                            candidate_tp2=_cand_tp2,
                             candidates_json=sh_json,
                             htf_bias_consensus=htf_c,
                             setup_archetype=str(raw_out.get("setup_archetype") or "NONE"),
@@ -1582,7 +1617,10 @@ class LiveIntervalScheduler:
                         )
                         db.add(new_plan)
                         db.commit()
-                        logger.info(f"Armed M1 TradePlan #{new_plan.id} for {symbol} ({p_dir} zone [{z_low}, {z_high}]).")
+                        logger.info(
+                            f"Armed M1 TradePlan #{new_plan.id} for {symbol} ({plan_mode} {p_dir} "
+                            f"zone [{z_low}, {z_high}], src={'RADAR_WAIT' if _has_directional_radar else 'PRE_TRIGGER'})."
+                        )
                 except Exception as plan_err:
                     logger.debug(f"TradePlan arming note for {symbol}: {plan_err}")
 
