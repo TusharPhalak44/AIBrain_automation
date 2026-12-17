@@ -435,12 +435,15 @@ def _cell_is_fully_banned_by_dont_rules(
             continue
         pair_match = (rp == "ALL") or (rp == nsym)
         setup_match = (rs == "ALL") or (rs == nsetup)
-        if not (pair_match and setup_match and (rp != "ALL" or rs != "ALL")):
-            continue
-        if scope_block_all and not has_narrow_matcher:
-            return True
-        if not r.matcher_json and not _extract_text_constraints(str(r.rule_text or "").lower()):
-            return True
+        if pair_match and setup_match and (rp != "ALL" or rs != "ALL"):
+            # Any active DONT rule scoping this (pair, setup) without narrow parameter constraints
+            # bans the cell before calling Gemini (0 tokens spent), even if scope_block_all wasn't explicitly set.
+            if not has_narrow_matcher:
+                return True
+            if scope_block_all:
+                return True
+            if not r.matcher_json and not _extract_text_constraints(str(r.rule_text or "").lower()):
+                return True
     return False
 
 

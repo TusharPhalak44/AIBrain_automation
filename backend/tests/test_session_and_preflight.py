@@ -540,3 +540,93 @@ def test_dsl_unknown_key_auto_map_repair_and_prompt_allowlist():
         assert k in p
 
 
+def test_swing_htf_neutral_half_risk_allowed_and_opposing_blocked():
+    from datetime import datetime, timedelta, timezone
+    from decimal import Decimal
+    import pandas as pd
+    from backend.app.ai_brain.m1_trigger_watcher import evaluate_m1_trigger
+    from backend.app.ai_brain.swing_structure_engine import check_htf_counter_trend_gate
+    from backend.app.ai_brain.scheduler import scheduler as sched
+    from backend.app.db.models import TradePlan
+
+    # 1. check_htf_counter_trend_gate: SWING + NEUTRAL -> HTF_NEUTRAL_HALF; SCALP + NEUTRAL -> blocked; SWING + opposing -> blocked
+    ok_sw, msg_sw = check_htf_counter_trend_gate("GOLD#", "BUY", "NEUTRAL", mode="SWING")
+    assert ok_sw is True and msg_sw == "HTF_NEUTRAL_HALF"
+    ok_sc, _ = check_htf_counter_trend_gate("GOLD#", "BUY", "NEUTRAL", mode="SCALP")
+    assert ok_sc is False
+    ok_opp, _ = check_htf_counter_trend_gate("GOLD#", "BUY", "BEARISH", mode="SWING")
+    assert ok_opp is False
+
+    # 2. check_gemini_skip_policy: SWING + NEUTRAL is NOT skipped; SCALP + NEUTRAL IS skipped
+    skip_sw, _ = sched.check_gemini_skip_policy("GOLD#", None, "NEUTRAL", dealing_range_pct=50.0, mode="SWING")
+    skip_sc, _ = sched.check_gemini_skip_policy("GOLD#", None, "NEUTRAL", dealing_range_pct=50.0, mode="SCALP")
+    assert skip_sw is False
+    assert skip_sc is True
+
+    # 3. evaluate_m1_trigger: SWING plan stays ARMED / triggers when HTF is NEUTRAL (not invalidated)
+    now = datetime.now(timezone.utc)
+    plan = TradePlan(
+        symbol="GOLD#",
+        mode="SWING",
+        direction="BUY",
+        status="ARMED",
+        zone_low=Decimal("2600.0"),
+        zone_high=Decimal("2610.0"),
+        invalidation_price=Decimal("2590.0"),
+        required_trigger_type="M1_ANY",
+        htf_bias_consensus="NEUTRAL",
+        expires_at_utc=now + timedelta(hours=6),
+    )
+    times = [now - timedelta(minutes=20 - i) for i in range(20)]
+    rows = [
+        {"time": t, "open": 2602.0, "high": 2608.0, "low": 2601.5, "close": 2607.5, "tick_volume": 100, "spread": 10}
+        if i == 18
+        else {"time": t, "open": 2602.0, "high": 2604.0, "low": 2601.0, "close": 2602.5, "tick_volume": 80, "spread": 10}
+        for i, t in enumerate(times)
+    ]
+    ev = evaluate_m1_trigger(
+        plan=plan,
+        df_m1=pd.DataFrame(rows),
+        current_spread_points=10,
+        max_spread_points=80,
+        news_blackout_active=False,
+        current_htf_bias="NEUTRAL",
+        now_dt=now,
+        exclude_forming=True,
+    )
+    assert ev["action"] == "TRIGGER"
+
+
+def test_select_next_research_target_skips_dont_rule_cells_before_gemini(db_session):
+    import json
+    from backend.app.db.models import OperatorRule
+    from backend.app.strategy_factory.research_scheduler import (
+        _cell_is_fully_banned_by_dont_rules,
+        select_next_research_target,
+    )
+
+    rule = OperatorRule(
+        rule_type="DONT",
+        active=True,
+        scope_pair="BTCUSD#",
+        scope_setup="liquidity_sweep_fvg_v1",
+        scope_session="ALL",
+        rule_text="Non Profitable",
+        matcher_json=json.dumps({"rule_type": "DONT", "scope_pair": "BTCUSD#", "scope_setup": "liquidity_sweep_fvg_v1"}),
+    )
+    db_session.add(rule)
+    db_session.commit()
+
+    assert _cell_is_fully_banned_by_dont_rules("BTCUSD#", "liquidity_sweep_fvg_v1", [rule]) is True
+    assert _cell_is_fully_banned_by_dont_rules("GOLD#", "liquidity_sweep_fvg_v1", [rule]) is False
+
+    sym, setup, _, _, _ = select_next_research_target(
+        db_session,
+        pairs=["BTCUSD#", "GOLD#"],
+        setups=["liquidity_sweep_fvg_v1"],
+        timeframes=["M15"],
+    )
+    assert (sym, setup) == ("GOLD#", "liquidity_sweep_fvg_v1")
+
+
+
