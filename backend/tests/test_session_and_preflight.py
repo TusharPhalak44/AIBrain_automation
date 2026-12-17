@@ -629,4 +629,144 @@ def test_select_next_research_target_skips_dont_rule_cells_before_gemini(db_sess
     assert (sym, setup) == ("GOLD#", "liquidity_sweep_fvg_v1")
 
 
+def test_wait_radar_plan_rechecks_dealing_range_spread_and_rr_at_trigger(db_session):
+    import asyncio
+    from datetime import datetime, timedelta, timezone
+    from decimal import Decimal
+    from backend.app.ai_brain.scheduler import scheduler
+    from backend.app.db.models import AppSettings, TradePlan, TradingPairBot
+
+    st = db_session.query(AppSettings).filter_by(id=1).first()
+    if st:
+        st.execution_mode = "AUTO"
+        st.active_account_type = "DEMO"
+        db_session.commit()
+    if not db_session.query(TradingPairBot).filter_by(symbol="GOLD#").first():
+        db_session.add(TradingPairBot(symbol="GOLD#", asset_class="COMMODITIES", enabled=True, digits=2, max_spread_points=50))
+        db_session.commit()
+
+    now = datetime.now(timezone.utc)
+    plan = TradePlan(
+        account_type="DEMO",
+        symbol="GOLD#",
+        mode="SWING",
+        direction="BUY",
+        status="ARMED",
+        zone_low=Decimal("2600.0"),
+        zone_high=Decimal("2605.0"),
+        invalidation_price=Decimal("2590.0"),
+        required_trigger_type="M1_ANY",
+        htf_bias_consensus="BULLISH",
+        setup_archetype="NONE",
+        expires_at_utc=now + timedelta(hours=4),
+    )
+    db_session.add(plan)
+    db_session.commit()
+    db_session.refresh(plan)
+
+    # 1. Dealing range > 85% MUST block BUY at trigger time (no bypass for WAIT+radar plans)
+    r_dr = asyncio.run(
+        scheduler.validate_and_dispatch_plan(
+            plan=plan,
+            entry_price=2602.0,
+            sl=2590.0,
+            tp1=2625.0,
+            tp2=2640.0,
+            spread_points=10,
+            m15_atr_14=5.0,
+            htf_bias_consensus="BULLISH",
+            db=db_session,
+            target_meta={"dealing_range_pct": 92.0},
+            idempotency_key="test_dr_block_1",
+        )
+    )
+    assert r_dr["dispatched"] is False
+    assert r_dr["status"] == "BLOCKED_DEALING_RANGE"
+
+    # 2. Excessive spread MUST still block at trigger time
+    r_sp = asyncio.run(
+        scheduler.validate_and_dispatch_plan(
+            plan=plan,
+            entry_price=2602.0,
+            sl=2590.0,
+            tp1=2625.0,
+            tp2=2640.0,
+            spread_points=999,
+            m15_atr_14=5.0,
+            htf_bias_consensus="BULLISH",
+            db=db_session,
+            target_meta={"dealing_range_pct": 50.0},
+            idempotency_key="test_sp_block_1",
+        )
+    )
+    assert r_sp["dispatched"] is False
+    assert "SPREAD" in str(r_sp["status"]).upper() or "spread" in str(r_sp.get("reason", "")).lower()
+
+    # 3. Poor R:R (< 1.30R SWING TP1) MUST still block at trigger time
+    r_rr = asyncio.run(
+        scheduler.validate_and_dispatch_plan(
+            plan=plan,
+            entry_price=2602.0,
+            sl=2590.0,
+            tp1=2610.0,  # 0.67R < 1.30R
+            tp2=2612.0,
+            spread_points=10,
+            m15_atr_14=5.0,
+            htf_bias_consensus="BULLISH",
+            db=db_session,
+            target_meta={"dealing_range_pct": 50.0},
+            idempotency_key="test_rr_block_1",
+        )
+    )
+    assert r_rr["dispatched"] is False
+    assert "GEOMETRY" in str(r_rr["status"]).upper() or "R:R" in str(r_rr.get("reason", ""))
+
+
+def test_probation_pack_adapter_and_lifecycle_hydration(db_session):
+    from backend.app.db.models import Combination, CombinationLifecycle
+    from backend.app.strategy_factory.promotion_manager import _hydrate_strategy_pack_adapter
+    from backend.app.strategy_factory.strategy_wallet import add_probation_strategy_to_wallet
+
+    # Pack strategy 01_gold_m15_london_asian_breakout resolves cleanly for live evaluation
+    adapter = _hydrate_strategy_pack_adapter("01_gold_m15_london_asian_breakout")
+    assert adapter is not None
+    assert adapter.id == "01_gold_m15_london_asian_breakout"
+
+    # Adding PROBATION wallet row automatically activates CombinationLifecycle='PROBATION'
+    c = Combination(
+        combo_hash="prob_live_lc_test_1",
+        strategy_id="01_gold_m15_london_asian_breakout",
+        params_json="{}",
+        entry_rule_json="{}",
+        sl_rule_json="{}",
+        tp_rule_json="{}",
+        exit_profile_json="{}",
+        regime_filter_json="{}",
+        symbol="GOLD#",
+        signal_tf="M15",
+        trigger_tf="M15",
+    )
+    db_session.add(c)
+    db_session.commit()
+    db_session.refresh(c)
+    add_probation_strategy_to_wallet(
+        db_session,
+        combination_id=c.id,
+        proposal_id=None,
+        symbol="GOLD#",
+        timeframe="M15",
+        strategy_id="01_gold_m15_london_asian_breakout",
+        dsl_hash="prob_live_lc_hash_1",
+        name="01_gold_live_test",
+        spec_json="{}",
+        pf=1.27,
+        expectancy_r=0.16,
+        max_dd_pct=3.71,
+        trades=56,
+    )
+    lc = db_session.query(CombinationLifecycle).filter_by(combination_id=c.id).first()
+    assert lc is not None and lc.status == "PROBATION"
+
+
+
 

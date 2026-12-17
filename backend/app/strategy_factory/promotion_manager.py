@@ -922,7 +922,45 @@ class PromotionManager:
                 "reason": gate_res.primary_reason,
             }
 
+        # StrategyWallet PROBATION guardrails: DEMO-only (NEVER LIVE), max 1 open trade, min lot only
+        from backend.app.db.models import StrategyWallet
+        _wallet_row = (
+            db.query(StrategyWallet)
+            .filter(StrategyWallet.combination_id == combination_id, StrategyWallet.status == "PROBATION")
+            .first()
+        )
+        if _wallet_row is not None:
+            if active_acc != "DEMO":
+                return {
+                    "status": "PROBATION_DEMO_ONLY",
+                    "dispatched": False,
+                    "combination_id": combination_id,
+                    "lifecycle_status": status,
+                    "reason": f"PROBATION wallet #{_wallet_row.id} is strictly DEMO-only (never LIVE).",
+                }
+            _open_prob = (
+                db.query(TradeLedger)
+                .filter(
+                    TradeLedger.combination_id == combination_id,
+                    TradeLedger.status.in_(["OPEN", "PARTIAL_TP1"]),
+                )
+                .count()
+            )
+            if _open_prob >= 1:
+                return {
+                    "status": "PROBATION_MAX_1_OPEN",
+                    "dispatched": False,
+                    "combination_id": combination_id,
+                    "lifecycle_status": status,
+                    "reason": f"PROBATION wallet #{_wallet_row.id} already has {_open_prob} open trade (max 1).",
+                }
+
         # 5. Dispatch through single OrderExecutor (with write-ahead + RiskGovernor enforcement)
+        _dispatch_lots = float(gate_res.computed_lots)
+        if _wallet_row is not None and getattr(_wallet_row, "min_lot_only", True):
+            from backend.app.core.instruments import get_symbol_spec as _get_sym_spec
+            _spec_min = float(getattr(_get_sym_spec(symbol.upper()), "min_lot", 0.01) or 0.01)
+            _dispatch_lots = min(_dispatch_lots, _spec_min) if _dispatch_lots > 0 else _spec_min
         magic = 2001 if mode.upper() == "SWING" else 1001
         idem_key = f"FACTORY_{status}_C{combination_id}_{symbol.upper()}_{int((_to_utc(now_dt) or now_utc()).timestamp())}"
         exec_res = await order_executor.execute_auto_order(
@@ -930,7 +968,7 @@ class PromotionManager:
             mode=mode.upper(),
             magic=magic,
             direction=direction.upper(),
-            lots=float(gate_res.computed_lots),
+            lots=_dispatch_lots,
             entry=float(entry_price),
             sl=float(sl),
             tp1=float(tp1),
@@ -1165,14 +1203,19 @@ class PromotionManager:
             if df_raw is None or not isinstance(df_raw, pd.DataFrame) or len(df_raw) < 26:
                 continue
 
-            # Resolve strategy (supports both standard adapters and AI-invented Building-Block DSL setups)
+            # Resolve strategy (supports standard adapters, AI-invented DSL setups, and validated strategy_pack modules)
             try:
                 if str(combo.strategy_id or "").startswith("ai_dsl_"):
                     strat = hydrate_invented_setup_adapter(db, combo.strategy_id)
                     if strat is None:
                         continue
                 else:
-                    strat = get_strategy(combo.strategy_id)
+                    try:
+                        strat = get_strategy(combo.strategy_id)
+                    except KeyError:
+                        strat = _hydrate_strategy_pack_adapter(combo.strategy_id)
+                        if strat is None:
+                            continue
             except Exception as strat_err:
                 logger.debug(f"Active combination #{combo.id} strategy resolve skipped: {strat_err}")
                 continue
@@ -1382,6 +1425,56 @@ class PromotionManager:
             )
 
         return outcomes
+
+
+def _hydrate_strategy_pack_adapter(strategy_id: str):
+    """Load a validated `strategy_pack/validated/<strategy_id>.py` module into a Signal-emitting adapter."""
+    import importlib.util
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    sid = str(strategy_id or "").strip()
+    if not sid or "/" in sid or "\\" in sid or ".." in sid:
+        return None
+    root = Path(__file__).resolve().parents[3]
+    mod_path = root / "strategy_pack" / "validated" / f"{sid}.py"
+    if not mod_path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location(f"strategy_pack_{sid}", str(mod_path))
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    import numpy as np
+    import pandas as pd
+    mod.pd = pd
+    mod.np = np
+    spec.loader.exec_module(mod)
+    eval_fn = getattr(mod, "evaluate", None)
+    default_params = dict(getattr(mod, "DEFAULT_PARAMS", {}) or {})
+    if not callable(eval_fn):
+        return None
+
+    class _PackAdapter:
+        id = sid
+        name = sid
+        params_schema = {}
+
+        def signal(self, df, htf_df=None, params=None):
+            merged = {**default_params, **(params or {})}
+            res = eval_fn(df, merged)
+            if not isinstance(res, dict) or res.get("direction") not in ("BUY", "SELL"):
+                return None
+            return SimpleNamespace(
+                direction=res["direction"],
+                entry=float(res.get("entry") or df["close"].iloc[-1]),
+                invalidation_price=float(res.get("sl") or 0.0),
+                tp1=float(res.get("tp1") or 0.0),
+                tp2=float(res.get("tp2") or 0.0),
+                mode=str(res.get("mode") or "SCALP").upper(),
+                reason=str(res.get("reason") or sid),
+            )
+
+    return _PackAdapter()
 
 
 promotion_manager = PromotionManager()

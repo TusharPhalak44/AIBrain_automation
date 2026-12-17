@@ -122,7 +122,24 @@ def add_probation_strategy_to_wallet(
     db.add(row)
     db.commit()
     db.refresh(row)
+    _ensure_probation_lifecycle(db, combination_id)
     return row
+
+
+def _ensure_probation_lifecycle(db: Session, combination_id: Optional[int]) -> None:
+    """Ensure PROBATION wallet strategies are active in CombinationLifecycle so PromotionManager evaluates them live."""
+    if not combination_id:
+        return
+    try:
+        from backend.app.db.models import CombinationLifecycle
+        lc = db.query(CombinationLifecycle).filter(CombinationLifecycle.combination_id == combination_id).first()
+        if lc is None:
+            db.add(CombinationLifecycle(combination_id=combination_id, status="PROBATION"))
+        elif lc.status not in ("DEMO", "PROBATION"):
+            lc.status = "PROBATION"
+        db.commit()
+    except Exception:
+        pass
 
 
 def add_passing_strategy_to_wallet(
