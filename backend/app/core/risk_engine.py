@@ -13,6 +13,45 @@ from decimal import Decimal
 from typing import Optional, Tuple
 
 
+# Single source of truth for minimum net R:R floors (after spread deduction).
+# Imported by Gemini prompts (gemini_supervisor, strategy_generator) and preflight auto-repair.
+MIN_TP1_RR_SCALP: float = 1.15
+MIN_TP1_RR_SWING: float = 1.30
+MIN_TP2_RR_SCALP: float = 1.80
+MIN_TP2_RR_SWING: float = 2.00
+MIN_BLENDED_RR_SCALP: float = 1.20
+MIN_BLENDED_RR_SWING: float = 1.50
+
+
+def get_min_tp1_rr(mode: str) -> float:
+    return MIN_TP1_RR_SCALP if str(mode or "SCALP").upper() == "SCALP" else MIN_TP1_RR_SWING
+
+
+def get_min_tp2_rr(mode: str) -> float:
+    return MIN_TP2_RR_SCALP if str(mode or "SCALP").upper() == "SCALP" else MIN_TP2_RR_SWING
+
+
+def get_min_blended_rr(mode: str) -> float:
+    return MIN_BLENDED_RR_SCALP if str(mode or "SCALP").upper() == "SCALP" else MIN_BLENDED_RR_SWING
+
+
+def repair_rr_targets(
+    tp1_r: float,
+    tp2_r: float,
+    mode: str,
+    *,
+    spread_buffer_r: float = 0.15,
+) -> tuple[float, float, bool]:
+    """Ensure raw tp1_r / tp2_r clear the mode's net R:R floor (plus spread buffer) before preflight."""
+    min_tp1 = round(get_min_tp1_rr(mode) + max(0.0, float(spread_buffer_r)), 3)
+    min_tp2 = round(get_min_tp2_rr(mode) + max(0.0, float(spread_buffer_r)), 3)
+    orig_tp1, orig_tp2 = float(tp1_r), float(tp2_r)
+    new_tp1 = round(max(orig_tp1, min_tp1), 3)
+    new_tp2 = round(max(orig_tp2, min_tp2, new_tp1 + 0.5), 3)
+    repaired = (abs(new_tp1 - orig_tp1) > 1e-6) or (abs(new_tp2 - orig_tp2) > 1e-6)
+    return new_tp1, new_tp2, repaired
+
+
 class RiskEngine:
     """Deterministic risk gatekeeper enforcing non-negotiable safety limits."""
 
@@ -238,19 +277,19 @@ class RiskEngine:
             return False, f"Net TP distance non-positive after spread ({net_tp1_dist:.5f})"
 
         rr_tp1 = net_tp1_dist / sl_dist
-        min_tp1_rr = 1.15 if mode_u == "SCALP" else 1.30
+        min_tp1_rr = get_min_tp1_rr(mode_u)
         if rr_tp1 < (min_tp1_rr - 1e-4):
             return False, f"Net R:R ratio {rr_tp1:.2f} < minimum required {min_tp1_rr:.2f} TP1 for {mode} (after spread {current_spread_price})"
 
         eff_tp2 = tp2 if tp2 > 0 else tp1
         net_tp2_dist = max(0.0, abs(eff_tp2 - entry) - current_spread_price)
         rr_tp2 = net_tp2_dist / sl_dist
-        min_tp2_rr = 1.80 if mode_u == "SCALP" else 2.00
+        min_tp2_rr = get_min_tp2_rr(mode_u)
         if tp2 > 0 and rr_tp2 < (min_tp2_rr - 1e-4):
             return False, f"Net TP2 R:R ratio {rr_tp2:.2f} < minimum required {min_tp2_rr:.2f} for {mode}"
 
         blended_rr = (0.70 * rr_tp1) + (0.30 * rr_tp2)
-        min_blended_rr = 1.20 if mode_u == "SCALP" else 1.50
+        min_blended_rr = get_min_blended_rr(mode_u)
         if blended_rr < (min_blended_rr - 1e-4):
             return False, f"Blended Expectancy R:R {blended_rr:.2f} < minimum required {min_blended_rr:.2f} for {mode}"
 

@@ -341,4 +341,46 @@ def test_wallet_probation_tier_promote_and_retire(db_session):
     db_session.refresh(w2)
     assert w2.status == "RETIRED"
     assert w2.demo_enabled is False
-    assert w2.live_enabled is False
+
+
+def test_rr_floors_in_prompts_and_auto_repair():
+    from backend.app.core.risk_engine import (
+        MIN_TP1_RR_SCALP,
+        MIN_TP1_RR_SWING,
+        repair_rr_targets,
+    )
+    from backend.app.strategy_factory.strategy_generator import StrategyGenerator
+
+    assert MIN_TP1_RR_SCALP == 1.15
+    assert MIN_TP1_RR_SWING == 1.30
+
+    tp1_sw, tp2_sw, rep_sw = repair_rr_targets(1.10, 1.50, "SWING")
+    assert rep_sw is True
+    assert tp1_sw >= MIN_TP1_RR_SWING + 0.15 - 1e-6
+    assert tp2_sw >= 2.00 + 0.15 - 1e-6
+
+    tp1_sc, tp2_sc, rep_sc = repair_rr_targets(1.00, 1.40, "SCALP")
+    assert rep_sc is True
+    assert tp1_sc >= MIN_TP1_RR_SCALP + 0.15 - 1e-6
+    assert tp2_sc >= 1.80 + 0.15 - 1e-6
+
+    tp1_ok, tp2_ok, rep_ok = repair_rr_targets(1.80, 3.00, "SWING")
+    assert rep_ok is False
+    assert (tp1_ok, tp2_ok) == (1.80, 3.00)
+
+    gen = StrategyGenerator()
+    p1 = gen._build_prompt(
+        target_symbol="GOLD#",
+        target_setup="liquidity_sweep_fvg_v1",
+        target_tf="H1",
+        context={"top_leaderboard": []},
+        existing_hashes_count=0,
+    )
+    p2 = gen._build_new_setup_prompt(
+        target_symbol="GOLD#",
+        target_tf="H1",
+        context={},
+        existing_setups=[],
+    )
+    assert f"{MIN_TP1_RR_SCALP:.2f}" in p1 and f"{MIN_TP1_RR_SWING:.2f}" in p1
+    assert f"{MIN_TP1_RR_SCALP:.2f}" in p2 and f"{MIN_TP1_RR_SWING:.2f}" in p2

@@ -340,9 +340,9 @@ GATE 5: ASYMMETRIC GEOMETRY, STOP INVALIDATION & TRADE MANAGEMENT
    - BUY Stop Loss = Lowest wick of the liquidity sweep / Order Block MINUS volatility buffer (`0.20x {execution_tf} ATR` + current spread).
    - SELL Stop Loss = Highest wick of the liquidity sweep / Order Block PLUS volatility buffer (`0.20x {execution_tf} ATR` + current spread).
    - Never place stops at arbitrary fixed pip counts or directly on round psychological numbers (`00` / `50` levels).
-2. Minimum Net R:R Thresholds (After Spread Deduction):
-   - `SCALP`: TP1 (70% bank) >= 1.15R, TP2 (30% runner) >= 1.80R, Blended (0.70*TP1 + 0.30*TP2) >= 1.50R.
-   - `SWING`: TP1 (70% bank) >= 1.30R, TP2 (30% runner) >= 2.00R, Blended (0.70*TP1 + 0.30*TP2) >= 1.65R.
+2. Minimum Net R:R Thresholds (After Spread Deduction — synced with risk_engine):
+   - `SCALP`: TP1 (70% bank) >= {min_tp1_rr_scalp:.2f}R, TP2 (30% runner) >= {min_tp2_rr_scalp:.2f}R, Blended (0.70*TP1 + 0.30*TP2) >= {min_blended_rr_scalp:.2f}R.
+   - `SWING`: TP1 (70% bank) >= {min_tp1_rr_swing:.2f}R, TP2 (30% runner) >= {min_tp2_rr_swing:.2f}R, Blended (0.70*TP1 + 0.30*TP2) >= {min_blended_rr_swing:.2f}R.
    - If opposing HTF resistance/support blocks price before reaching minimum R:R, reject (`WAIT`).
 3. Constrained Choice Architecture (ZERO INVENTED PRICES — M15 SWING TARGETS ONLY):
    - Pre-computed M15 Structural Candidates: `candidate_sl={candidate_sl}`, `candidate_tp1_m15={candidate_tp1_nearest_h1}`, `candidate_tp2_m15={candidate_tp2_nearest_h4}` (ADR-14 used: {adr_used_pct}%, M15 Dealing Range: {dealing_range_pct}%).
@@ -425,11 +425,25 @@ def build_supervisor_prompt(context: Dict[str, Any]) -> str:
     from backend.app.core.friction_caps import get_max_spread_pct_of_sl
 
     _style = str(context.get("trade_style", "SCALP")).upper()
+    from backend.app.core.risk_engine import (
+        MIN_BLENDED_RR_SCALP,
+        MIN_BLENDED_RR_SWING,
+        MIN_TP1_RR_SCALP,
+        MIN_TP1_RR_SWING,
+        MIN_TP2_RR_SCALP,
+        MIN_TP2_RR_SWING,
+    )
     _caps_scalp = get_max_spread_pct_of_sl(symbol, "SCALP")
     _caps_swing = get_max_spread_pct_of_sl(symbol, "SWING")
     _caps_now = _caps_scalp if _style == "SCALP" else _caps_swing
 
     prompt = INSTITUTIONAL_5_GATE_SUPERVISOR_PROMPT.format(
+        min_tp1_rr_scalp=MIN_TP1_RR_SCALP,
+        min_tp1_rr_swing=MIN_TP1_RR_SWING,
+        min_tp2_rr_scalp=MIN_TP2_RR_SCALP,
+        min_tp2_rr_swing=MIN_TP2_RR_SWING,
+        min_blended_rr_scalp=MIN_BLENDED_RR_SCALP,
+        min_blended_rr_swing=MIN_BLENDED_RR_SWING,
         symbol=symbol,
         asset_class=context.get("asset_class", spec.asset_class if spec else "COMMODITIES"),
         digits=digits,

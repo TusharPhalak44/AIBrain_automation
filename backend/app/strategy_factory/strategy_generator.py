@@ -1347,9 +1347,21 @@ class StrategyGenerator:
         summary_block = f"MEMORY:\n{pair_summary[:600]}\n" if pair_summary else ""
         top_lb = json.dumps(context.get("leaderboard", [])[:2], separators=(",", ":"), default=str)[:300]
 
+        from backend.app.core.risk_engine import (
+            MIN_TP1_RR_SCALP,
+            MIN_TP1_RR_SWING,
+            MIN_TP2_RR_SCALP,
+            MIN_TP2_RR_SWING,
+        )
+        _rr_line = (
+            f"NET_RR_FLOORS (after spread): SCALP tp1_r>={MIN_TP1_RR_SCALP:.2f} (set >= {MIN_TP1_RR_SCALP+0.15:.2f}), "
+            f"tp2_r>={MIN_TP2_RR_SCALP:.2f}; SWING tp1_r>={MIN_TP1_RR_SWING:.2f} (set >= {MIN_TP1_RR_SWING+0.15:.2f}), "
+            f"tp2_r>={MIN_TP2_RR_SWING:.2f}.\n"
+        )
         prompt = (
             "Quant researcher: return STRICT RAW JSON ONLY (no fences) for ONE strategy spec.\n"
             f"TARGET: symbol={target_symbol} strategy_id={target_setup} signal_tf={target_tf} prior={existing_hashes_count}\n"
+            f"{_rr_line}"
             f"PARAMS_SCHEMA: {schema_json}\n"
             f"{parent_block}"
             f"{summary_block}"
@@ -1783,9 +1795,21 @@ class StrategyGenerator:
         summary_block = f"MEMORY:\n{pair_summary[:600]}\n" if pair_summary else ""
         catalog_txt = build_dsl_catalog_prompt_text()
         existing_line = f"EXISTING: {', '.join(existing_names)}\n" if existing_names else ""
+        from backend.app.core.risk_engine import (
+            MIN_TP1_RR_SCALP,
+            MIN_TP1_RR_SWING,
+            MIN_TP2_RR_SCALP,
+            MIN_TP2_RR_SWING,
+        )
+        _rr_line = (
+            f"NET_RR_FLOORS (after spread): SCALP tp1_r>={MIN_TP1_RR_SCALP:.2f} (set >= {MIN_TP1_RR_SCALP+0.15:.2f}), "
+            f"tp2_r>={MIN_TP2_RR_SCALP:.2f}; SWING tp1_r>={MIN_TP1_RR_SWING:.2f} (set >= {MIN_TP1_RR_SWING+0.15:.2f}), "
+            f"tp2_r>={MIN_TP2_RR_SWING:.2f}.\n"
+        )
         prompt = (
             "Quant researcher: invent ONE causal Building-Block DSL setup. STRICT RAW JSON ONLY (no code/fences).\n"
             f"TARGET: symbol={target_symbol} signal_tf={target_tf}; mode=SCALP|SWING; aim for high trade frequency.\n"
+            f"{_rr_line}"
             f"HARD_DONT_RULES:\n{dont_block}\n"
             f"{summary_block}"
             f"{existing_line}"

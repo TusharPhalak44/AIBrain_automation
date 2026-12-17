@@ -1030,6 +1030,34 @@ def execute_proposal_in_factory(
     proposal.updated_at_utc = now_utc()
     db.commit()
 
+    # Auto-repair tp1_r / tp2_r up to the mode's net R:R floor (+ spread buffer) before preflight
+    # so strategies are never silently rejected by risk_engine.validate_trade_geometry for R:R mismatch.
+    try:
+        from backend.app.core.risk_engine import repair_rr_targets
+
+        _custom_strat = custom_strategies.get(spec.strategy_id)
+        _eff_mode = (
+            str(getattr(getattr(_custom_strat, "spec", None), "mode", "") or "").upper()
+            or ("SCALP" if str(spec.signal_tf or "").upper() in ("M1", "M5", "M15", "M30") else "SWING")
+        )
+        _tp_rule = dict(spec.tp_rule or {})
+        _cur_tp1 = float(_tp_rule.get("tp1_r", 1.5))
+        _cur_tp2 = float(_tp_rule.get("tp2_r", max(2.5, _cur_tp1 + 1.0)))
+        _new_tp1, _new_tp2, _repaired = repair_rr_targets(_cur_tp1, _cur_tp2, _eff_mode)
+        if _repaired:
+            _tp_rule["tp1_r"] = _new_tp1
+            _tp_rule["tp2_r"] = _new_tp2
+            spec.tp_rule = _tp_rule
+            if _custom_strat is not None and hasattr(_custom_strat, "spec") and hasattr(_custom_strat.spec, "tp_profile"):
+                _custom_strat.spec.tp_profile.tp1_r = _new_tp1
+                _custom_strat.spec.tp_profile.tp2_r = _new_tp2
+            logger.info(
+                f"Auto-repaired R:R before preflight for proposal #{proposal.id} ({spec.symbol} {spec.signal_tf} {_eff_mode}): "
+                f"tp1_r {_cur_tp1}->{_new_tp1}, tp2_r {_cur_tp2}->{_new_tp2}"
+            )
+    except Exception as _rr_exc:
+        logger.debug(f"R:R auto-repair skipped: {_rr_exc}")
+
     # Fast 1-month sample preflight on development data (never touches holdout):
     # reject 0-signal DSL/candidates as NO_SIGNALS before running full 3y IS + WF backtest.
     from backend.app.strategy_factory.worker import preflight_1m_signal_check
