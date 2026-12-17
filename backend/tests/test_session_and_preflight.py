@@ -228,3 +228,106 @@ def test_coerce_defaults_strategy_tp_and_no_24h_stop_for_dsl_only():
     assert builtin_spec.sl_rule["sl_mode"] == "ATR_MULT"
     assert builtin_spec.tp_rule["tp_mode"] == "FIXED_R"
     assert builtin_spec.exit_profile["weekend_triple_swap_exit"] is True
+
+
+def test_wallet_probation_tier_promote_and_retire(db_session):
+    from decimal import Decimal
+    from backend.app.db.models import TradeLedger
+    from backend.app.strategy_factory.strategy_wallet import (
+        add_probation_strategy_to_wallet,
+        evaluate_wallet_demo_retirement,
+        is_probation_eligible,
+        serialize_wallet_row,
+    )
+
+    assert is_probation_eligible(wf_pf=1.27, wf_exp_r=0.16, wf_dd_pct=3.7, fail_reasons=["WF_OOS_CI_NOT_POSITIVE"]) is True
+    assert is_probation_eligible(wf_pf=1.10, wf_exp_r=0.16, wf_dd_pct=3.7, fail_reasons=["WF_OOS_CI_NOT_POSITIVE"]) is False
+    assert is_probation_eligible(wf_pf=1.27, wf_exp_r=0.16, wf_dd_pct=12.0, fail_reasons=["WF_OOS_CI_NOT_POSITIVE"]) is False
+
+    w = add_probation_strategy_to_wallet(
+        db_session,
+        combination_id=9001,
+        proposal_id=None,
+        symbol="GOLD#",
+        timeframe="M15",
+        strategy_id="01_gold_m15_london_asian_breakout",
+        dsl_hash="probation_test_hash_1",
+        name="01_gold_m15_probation",
+        spec_json="{}",
+        pf=1.271,
+        expectancy_r=0.160,
+        max_dd_pct=3.71,
+        trades=56,
+    )
+    ser = serialize_wallet_row(w)
+    assert ser["status"] == "PROBATION"
+    assert ser["demo_enabled"] is True
+    assert ser["min_lot_only"] is True
+    assert ser["max_open_trades"] == 1
+    assert ser["live_enabled"] is False
+
+    # 15 positive DEMO trades -> combined live+OOS CI > 0 -> auto-promote to DEMO_ACTIVE (still NEVER LIVE)
+    for i in range(15):
+        db_session.add(
+            TradeLedger(
+                account_type="DEMO",
+                symbol="GOLD#",
+                direction="BUY",
+                mode="SCALP",
+                status="CLOSED",
+                lots=Decimal("0.01"),
+                entry_price=Decimal("2600.0"),
+                sl_price=Decimal("2590.0"),
+                tp1_price=Decimal("2615.0"),
+                tp2_price=Decimal("2630.0"),
+                r_multiple=Decimal("0.80"),
+                combination_id=9001,
+            )
+        )
+    db_session.commit()
+    res = evaluate_wallet_demo_retirement(db_session)
+    assert res["promoted_count"] == 1
+    db_session.refresh(w)
+    assert w.status == "DEMO_ACTIVE"
+    assert w.live_enabled is False
+
+    # Separate PROBATION row with 20 losing DEMO trades -> auto-retire
+    w2 = add_probation_strategy_to_wallet(
+        db_session,
+        combination_id=9002,
+        proposal_id=None,
+        symbol="GOLD#",
+        timeframe="H1",
+        strategy_id="crypto_volatility_squeeze_v1",
+        dsl_hash="probation_test_hash_2",
+        name="probation_loser",
+        spec_json="{}",
+        pf=1.26,
+        expectancy_r=0.09,
+        max_dd_pct=3.8,
+        trades=106,
+    )
+    for i in range(20):
+        db_session.add(
+            TradeLedger(
+                account_type="DEMO",
+                symbol="GOLD#",
+                direction="BUY",
+                mode="SWING",
+                status="CLOSED",
+                lots=Decimal("0.01"),
+                entry_price=Decimal("2600.0"),
+                sl_price=Decimal("2590.0"),
+                tp1_price=Decimal("2615.0"),
+                tp2_price=Decimal("2630.0"),
+                r_multiple=Decimal("-0.30"),
+                combination_id=9002,
+            )
+        )
+    db_session.commit()
+    res2 = evaluate_wallet_demo_retirement(db_session)
+    assert res2["retired_count"] == 1
+    db_session.refresh(w2)
+    assert w2.status == "RETIRED"
+    assert w2.demo_enabled is False
+    assert w2.live_enabled is False

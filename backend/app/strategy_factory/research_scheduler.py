@@ -1173,6 +1173,17 @@ def execute_proposal_in_factory(
         )
         metric_row = wf_row if (wf_row is not None and int(wf_row.trades or 0) > 0) else (is_row or wf_row)
         fail_list = json.loads(wf_row.fail_reasons_json or "[]") if wf_row is not None else []
+        from backend.app.strategy_factory.strategy_wallet import (
+            add_probation_strategy_to_wallet,
+            is_probation_eligible,
+        )
+        probation_ok = (not did_pass) and (wf_row is not None) and is_probation_eligible(
+            wf_pf=float(wf_row.profit_factor or 0.0),
+            wf_exp_r=float(wf_row.expectancy_r or 0.0),
+            wf_dd_pct=float(wf_row.max_dd_pct or 0.0),
+            fail_reasons=fail_list,
+        )
+        verdict_str = "PASS" if did_pass else ("PROBATION" if probation_ok else "FAIL")
         log_research_result(
             db,
             pair=spec.symbol,
@@ -1183,7 +1194,7 @@ def execute_proposal_in_factory(
             expectancy=float(metric_row.expectancy_r) if metric_row is not None else 0.0,
             max_dd=float(metric_row.max_dd_pct) if metric_row is not None else 0.0,
             trades=int(metric_row.trades) if metric_row is not None else 0,
-            verdict="PASS" if did_pass else "FAIL",
+            verdict=verdict_str,
             fail_reason=(None if did_pass else (", ".join(str(x) for x in fail_list) or combo_status)),
         )
         if did_pass:
@@ -1201,6 +1212,22 @@ def execute_proposal_in_factory(
                 expectancy_r=float(metric_row.expectancy_r) if metric_row is not None else 0.0,
                 max_dd_pct=float(metric_row.max_dd_pct) if metric_row is not None else 0.0,
                 trades=int(metric_row.trades) if metric_row is not None else 0,
+            )
+        elif probation_ok:
+            add_probation_strategy_to_wallet(
+                db,
+                combination_id=combo.id if combo else None,
+                proposal_id=proposal.id,
+                symbol=spec.symbol,
+                timeframe=spec.signal_tf,
+                strategy_id=spec.strategy_id,
+                dsl_hash=dsl_hash_key,
+                name=f"{spec.symbol} {spec.signal_tf} {spec.strategy_id}",
+                spec_json=spec.canonical_json(),
+                pf=float(wf_row.profit_factor or 0.0),
+                expectancy_r=float(wf_row.expectancy_r or 0.0),
+                max_dd_pct=float(wf_row.max_dd_pct or 0.0),
+                trades=int(wf_row.trades or 0),
             )
     except Exception as mem_exc:
         logger.debug(f"research_memory/wallet log skipped: {mem_exc}")

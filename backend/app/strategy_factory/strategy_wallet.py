@@ -9,6 +9,8 @@ Rules:
 
 from __future__ import annotations
 
+import json
+import math
 from decimal import Decimal
 from typing import Any, Dict, List, Optional
 from sqlalchemy import desc
@@ -18,6 +20,109 @@ from backend.app.core.clock_sync import now_utc
 from backend.app.db.models import StrategyWallet, TradeLedger
 
 AUTO_RETIRE_MIN_DEMO_TRADES = 20
+PROBATION_MIN_PF = 1.20
+PROBATION_MAX_DD_PCT = 10.0
+
+
+def is_probation_eligible(
+    *,
+    wf_pf: float,
+    wf_exp_r: float,
+    wf_dd_pct: float,
+    fail_reasons: List[str],
+) -> bool:
+    """Return True if WF_OOS meets PF>=1.2, exp>0, DD<=10% and failed only the CI gate."""
+    if float(wf_pf or 0.0) < PROBATION_MIN_PF:
+        return False
+    if float(wf_exp_r or 0.0) <= 0.0:
+        return False
+    if float(wf_dd_pct or 0.0) > PROBATION_MAX_DD_PCT:
+        return False
+    reasons = [str(r or "").upper() for r in (fail_reasons or []) if str(r or "").strip()]
+    if not reasons:
+        return False
+    return all("CI_NOT_POSITIVE" in r for r in reasons)
+
+
+def add_probation_strategy_to_wallet(
+    db: Session,
+    *,
+    combination_id: Optional[int],
+    proposal_id: Optional[int],
+    symbol: str,
+    timeframe: str,
+    strategy_id: str,
+    dsl_hash: str,
+    name: str,
+    spec_json: str,
+    pf: float,
+    expectancy_r: float,
+    max_dd_pct: float,
+    trades: int,
+) -> StrategyWallet:
+    """Add a WF_OOS positive-edge strategy (CI failed) as PROBATION: DEMO only, min lot, max 1 open trade, NEVER LIVE."""
+    sym_u = str(symbol).strip().upper()
+    tf_u = str(timeframe).strip().upper()
+    try:
+        spec_obj = json.loads(spec_json or "{}")
+        if isinstance(spec_obj, dict):
+            spec_obj["max_open_trades"] = 1
+            spec_json = json.dumps(spec_obj)
+    except Exception:
+        pass
+
+    existing = (
+        db.query(StrategyWallet)
+        .filter(
+            StrategyWallet.symbol == sym_u,
+            StrategyWallet.timeframe == tf_u,
+            StrategyWallet.dsl_hash == dsl_hash,
+        )
+        .first()
+    )
+    now = now_utc()
+    if existing is not None:
+        if existing.status != "DEMO_ACTIVE":
+            existing.status = "PROBATION"
+            existing.demo_enabled = True
+        existing.min_lot_only = True
+        existing.live_enabled = False
+        existing.backtest_pf = Decimal(f"{float(pf or 0.0):.4f}")
+        existing.backtest_expectancy_r = Decimal(f"{float(expectancy_r or 0.0):.4f}")
+        existing.backtest_max_dd_pct = Decimal(f"{float(max_dd_pct or 0.0):.4f}")
+        existing.backtest_trades = int(trades or 0)
+        existing.spec_json = spec_json or existing.spec_json
+        existing.updated_at_utc = now
+        db.commit()
+        db.refresh(existing)
+        return existing
+
+    row = StrategyWallet(
+        combination_id=combination_id,
+        proposal_id=proposal_id,
+        symbol=sym_u,
+        timeframe=tf_u,
+        strategy_id=str(strategy_id),
+        dsl_hash=str(dsl_hash),
+        name=str(name or f"{sym_u} {tf_u} {strategy_id}")[:120],
+        spec_json=spec_json or "{}",
+        status="PROBATION",
+        demo_enabled=True,
+        min_lot_only=True,
+        live_enabled=False,  # NEVER LIVE
+        backtest_pf=Decimal(f"{float(pf or 0.0):.4f}"),
+        backtest_expectancy_r=Decimal(f"{float(expectancy_r or 0.0):.4f}"),
+        backtest_max_dd_pct=Decimal(f"{float(max_dd_pct or 0.0):.4f}"),
+        backtest_trades=int(trades or 0),
+        demo_trades=0,
+        demo_expectancy_r=Decimal("0.0000"),
+        created_at_utc=now,
+        updated_at_utc=now,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return row
 
 
 def add_passing_strategy_to_wallet(
@@ -92,13 +197,18 @@ def evaluate_wallet_demo_retirement(
     *,
     min_demo_trades: int = AUTO_RETIRE_MIN_DEMO_TRADES,
 ) -> Dict[str, Any]:
-    """Refresh DEMO trade counts/expectancy for active wallet entries; auto-retire if >=20 trades & exp < 0."""
+    """Refresh DEMO trade counts/expectancy for active & PROBATION wallet entries.
+
+    - PROBATION -> DEMO_ACTIVE (PASS on DEMO, never LIVE) when live+OOS 95% CI lower bound > 0.
+    - DEMO_ACTIVE / PROBATION -> RETIRED after >=20 closed DEMO trades with expectancy < 0.
+    """
     active_rows = (
         db.query(StrategyWallet)
-        .filter(StrategyWallet.status.in_(["DEMO_ACTIVE", "DEMO_PAUSED"]))
+        .filter(StrategyWallet.status.in_(["DEMO_ACTIVE", "DEMO_PAUSED", "PROBATION"]))
         .all()
     )
     retired: List[Dict[str, Any]] = []
+    promoted: List[Dict[str, Any]] = []
     now = now_utc()
     for row in active_rows:
         if not row.combination_id:
@@ -114,10 +224,13 @@ def evaluate_wallet_demo_retirement(
             .all()
         )
         n = len(closed)
-        exp_r = (sum(float(t.r_multiple) for t in closed) / n) if n > 0 else 0.0
+        r_vals = [float(t.r_multiple) for t in closed]
+        exp_r = (sum(r_vals) / n) if n > 0 else 0.0
         row.demo_trades = n
         row.demo_expectancy_r = Decimal(f"{exp_r:.4f}")
+        row.live_enabled = False
         row.updated_at_utc = now
+
         if n >= int(min_demo_trades) and exp_r < 0.0:
             row.status = "RETIRED"
             row.demo_enabled = False
@@ -133,9 +246,38 @@ def evaluate_wallet_demo_retirement(
                     "reason": row.retire_reason,
                 }
             )
+        elif row.status == "PROBATION" and n >= 10 and exp_r > 0.0:
+            # Combined live DEMO + backtest WF_OOS mean & conservative 95% CI lower bound
+            oos_n = max(0, int(row.backtest_trades or 0))
+            oos_exp = float(row.backtest_expectancy_r or 0.0)
+            tot_n = n + oos_n
+            comb_mean = ((exp_r * n) + (oos_exp * oos_n)) / max(1, tot_n)
+            var = sum((x - exp_r) ** 2 for x in r_vals) / max(1, n - 1) if n > 1 else 1.0
+            se = math.sqrt(max(var, 0.25) / max(1, tot_n))
+            ci_low = comb_mean - 1.96 * se
+            if ci_low > 0.0:
+                row.status = "DEMO_ACTIVE"
+                row.demo_enabled = True
+                row.live_enabled = False  # NEVER LIVE
+                promoted.append(
+                    {
+                        "wallet_id": row.id,
+                        "combination_id": row.combination_id,
+                        "symbol": row.symbol,
+                        "timeframe": row.timeframe,
+                        "demo_trades": n,
+                        "combined_ci_low": round(ci_low, 4),
+                    }
+                )
     if active_rows:
         db.commit()
-    return {"checked": len(active_rows), "retired_count": len(retired), "retired": retired}
+    return {
+        "checked": len(active_rows),
+        "retired_count": len(retired),
+        "retired": retired,
+        "promoted_count": len(promoted),
+        "promoted": promoted,
+    }
 
 
 def serialize_wallet_row(r: StrategyWallet) -> Dict[str, Any]:
@@ -151,6 +293,7 @@ def serialize_wallet_row(r: StrategyWallet) -> Dict[str, Any]:
         "status": r.status,
         "demo_enabled": bool(r.demo_enabled),
         "min_lot_only": bool(r.min_lot_only),
+        "max_open_trades": 1 if r.status == "PROBATION" else None,
         "live_enabled": False,  # LIVE promotion stays strictly manual
         "backtest_pf": float(r.backtest_pf or 0.0),
         "backtest_expectancy_r": float(r.backtest_expectancy_r or 0.0),
