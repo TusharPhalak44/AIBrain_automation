@@ -20,6 +20,57 @@ from backend.app.core.clock_sync import now_utc
 
 logger = logging.getLogger(__name__)
 
+
+def ea_broker_symbol(symbol: str) -> str:
+    """Map an internal pair (`GOLD#`) to the live MT5 chart symbol via the order-executor resolver."""
+    from backend.app.core.instruments import resolve_mt5_symbol
+
+    raw = str(symbol or "").strip()
+    if not raw:
+        return ""
+    try:
+        resolved = str(resolve_mt5_symbol(raw) or raw).strip()
+    except Exception:
+        resolved = raw
+    return resolved or raw
+
+
+def ea_chartbot_filename(symbol: str) -> str:
+    """Filename PairChartBot writes for the broker chart symbol (`chartbot_GOLD.json`)."""
+    broker = ea_broker_symbol(symbol) or str(symbol or "")
+    clean = broker.replace("#", "_hash").replace("/", "_")
+    return f"chartbot_{clean}.json"
+
+
+def ea_heartbeat_lookup_keys(symbol: str) -> List[str]:
+    """Lookup keys covering the internal pair and the broker chart symbol the EA actually writes."""
+    from backend.app.core.instruments import get_symbol_spec
+
+    keys: List[str] = []
+
+    def _add(value: Optional[str]) -> None:
+        text = str(value or "").strip().upper()
+        if text and text not in keys:
+            keys.append(text)
+        hashed = text.replace("#", "_HASH")
+        if hashed and hashed not in keys:
+            keys.append(hashed)
+
+    raw = str(symbol or "").strip()
+    _add(raw)
+    broker = ea_broker_symbol(raw)
+    _add(broker)
+    _add(broker.rstrip("#"))
+    try:
+        spec = get_symbol_spec(raw)
+        _add(spec.symbol)
+        for alias in spec.aliases or []:
+            _add(alias)
+    except Exception:
+        pass
+    _add(raw.rstrip("#"))
+    return keys
+
 # Windows Execution State Flags
 ES_CONTINUOUS = 0x80000000
 ES_SYSTEM_REQUIRED = 0x00000001
@@ -267,40 +318,67 @@ class WatchdogService:
             logger.debug(f"MT5 Files folder resolve note: {exc}")
         return settings.mt5_files_path
 
-    def read_ea_heartbeats(self, files_dir: Optional[Path] = None) -> Dict[str, datetime]:
-        """Read PairChartBot `chartbot_<symbol>.json` files; return {chart symbol: last write UTC}.
+    def _record_ea_heartbeat(self, out: Dict[str, datetime], symbol: str, ts: datetime) -> None:
+        for key in ea_heartbeat_lookup_keys(symbol):
+            prev = out.get(key)
+            if prev is None or ts > prev:
+                out[key] = ts
 
+    def read_ea_heartbeats(self, files_dir: Optional[Path] = None) -> Dict[str, datetime]:
+        """Read PairChartBot heartbeat files using the same broker symbol map as order execution.
+
+        The EA writes `chartbot_<broker symbol>.json` (`chartbot_GOLD.json` on this account).
         File modification time is used (not the EA's broker-server TimeCurrent) so the age is true UTC.
         """
         out: Dict[str, datetime] = {}
         try:
             folder = Path(files_dir) if files_dir is not None else self.resolve_mt5_files_dir()
+            seen = set()
             for f in folder.glob("chartbot_*.json"):
+                seen.add(f.name.lower())
                 try:
                     payload = json.loads(f.read_text(encoding="utf-8", errors="ignore") or "{}")
                     sym = str(payload.get("symbol") or "").strip()
                     if not sym:
                         sym = f.stem[len("chartbot_"):].replace("_hash", "#")
-                    out[sym.upper()] = datetime.fromtimestamp(f.stat().st_mtime, tz=timezone.utc)
+                    ts = datetime.fromtimestamp(f.stat().st_mtime, tz=timezone.utc)
+                    self._record_ea_heartbeat(out, sym, ts)
                 except Exception as exc:
                     logger.debug(f"EA heartbeat file {f.name} unreadable: {exc}")
+
+            # Also open the broker-mapped filename for each known internal pair, in case the
+            # glob missed a file whose name uses the live MT5 symbol rather than the `#` key.
+            try:
+                from backend.app.core.instruments import ALL_SYMBOLS
+                for internal in ALL_SYMBOLS:
+                    mapped = folder / ea_chartbot_filename(internal)
+                    if mapped.name.lower() in seen or not mapped.is_file():
+                        continue
+                    ts = datetime.fromtimestamp(mapped.stat().st_mtime, tz=timezone.utc)
+                    self._record_ea_heartbeat(out, internal, ts)
+            except Exception as map_exc:
+                logger.debug(f"EA broker-mapped heartbeat read note: {map_exc}")
         except Exception as exc:
             logger.debug(f"EA heartbeat scan note: {exc}")
         self.ea_heartbeats = out
         return out
 
     def sync_ea_heartbeats_to_db(self, session, heartbeats: Optional[Dict[str, datetime]] = None) -> int:
-        """Persist the latest EA heartbeat per trading pair (exact chart symbol match only).
+        """Persist the latest EA heartbeat per trading pair using the broker symbol map.
 
-        An EA on `GOLD` does not protect `GOLD#` positions (it filters by `_Symbol`), so only an exact
-        match counts; pairs without one keep a NULL / old heartbeat and show as unprotected.
+        Internal `GOLD#` resolves to the live chart symbol (`GOLD`), so `chartbot_GOLD.json`
+        protects the `GOLD#` pair.
         """
         from backend.app.db.models import TradingPairBot
 
         hb = heartbeats if heartbeats is not None else self.ea_heartbeats
         updated = 0
         for pair in session.query(TradingPairBot).all():
-            ts = hb.get(str(pair.symbol or "").upper())
+            ts = None
+            for key in ea_heartbeat_lookup_keys(str(pair.symbol or "")):
+                ts = hb.get(key)
+                if ts is not None:
+                    break
             if ts is None:
                 continue
             cur = pair.ea_last_heartbeat_utc
@@ -314,7 +392,12 @@ class WatchdogService:
         return updated
 
     def ea_heartbeat_ok(self, symbol: str, timeout_sec: int = 120, now: Optional[datetime] = None) -> bool:
-        ts = (getattr(self, "ea_heartbeats", None) or {}).get(str(symbol or "").upper())
+        hb = getattr(self, "ea_heartbeats", None) or {}
+        ts = None
+        for key in ea_heartbeat_lookup_keys(symbol):
+            ts = hb.get(key)
+            if ts is not None:
+                break
         if ts is None:
             return False
         ref = now or datetime.now(timezone.utc)

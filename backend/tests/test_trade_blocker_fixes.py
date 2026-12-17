@@ -297,14 +297,16 @@ def test_ea_heartbeat_read_from_chartbot_files(db_session, tmp_path):
     stale.write_text(json.dumps({"symbol": "EURUSD#", "account_login": 1, "timestamp": 0}), encoding="utf-8")
     old_ts = (datetime.now(timezone.utc) - timedelta(hours=1)).timestamp()
     os.utime(stale, (old_ts, old_ts))
-    # EA attached to the plain "SILVER" chart must not count for the "SILVER#" pair
+    # This XM account charts plain broker symbols, so chartbot_SILVER.json protects SILVER#.
     (tmp_path / "chartbot_SILVER.json").write_text(json.dumps({"symbol": "SILVER"}), encoding="utf-8")
 
     hb = wd.read_ea_heartbeats(tmp_path)
-    assert set(hb) == {"GOLD#", "EURUSD#", "SILVER"}
+    assert "GOLD#" in hb and "GOLD" in hb
+    assert "SILVER#" in hb and "SILVER" in hb
     assert wd.ea_heartbeat_ok("GOLD#", timeout_sec=120) is True
     assert wd.ea_heartbeat_ok("EURUSD#", timeout_sec=120) is False
-    assert wd.ea_heartbeat_ok("SILVER#", timeout_sec=120) is False
+    assert wd.ea_heartbeat_ok("SILVER#", timeout_sec=120) is True
+    assert wd.ea_heartbeat_ok("SILVER", timeout_sec=120) is True
 
     pair = db_session.query(TradingPairBot).filter_by(symbol="GOLD#").first()
     if pair is None:
