@@ -98,10 +98,17 @@ class LiveIntervalScheduler:
         # Phase 6.2 Kill Switch disconnect tracker & Phase 6.4 Gemini call control
         self._mt5_disconnect_since_utc: Optional[datetime] = None
         self._stage_a_plan_cache: Dict[Tuple[str, str], int] = {}
+        self._last_scan_price_state: Dict[str, Tuple[float, Any]] = {}
         self._gemini_counters: Dict[str, int] = {
             "total_calls": 0,
             "skipped_cache": 0,
             "skipped_neutral_htf": 0,
+            "skipped_pre_gates": 0,
+            "skipped_low_delta": 0,
+            "skipped_budget": 0,
+            "screen_calls": 0,
+            "skipped_screen_no_setup": 0,
+            "decision_calls": 0,
         }
         # Phase 2.3 Per-symbol asyncio locks keyed by (event_loop_id, base_sym) to prevent TOCTOU races
         self._symbol_locks: Dict[Tuple[int, str], asyncio.Lock] = {}
@@ -140,6 +147,89 @@ class LiveIntervalScheduler:
     def get_gemini_call_counters(self) -> Dict[str, int]:
         """Lightweight Gemini call/skip counters exposed ONLY on /api/health (zero billing UI)."""
         return dict(self._gemini_counters)
+
+    def check_pre_gemini_gates(
+        self,
+        symbol: str,
+        packet: Any,
+        now_dt: datetime,
+    ) -> Tuple[bool, str]:
+        """
+        Run local Gates 1-2 BEFORE any Gemini API call so failing pairs consume zero tokens.
+        Gate 1: Session compatibility + news blackout.
+        Gate 2: ADR exhaustion (>=85%) + dealing-range extreme (BUY >85% / SELL <15%).
+        Returns (passed, reason).
+        """
+        if packet is None:
+            return False, "GATE1_NO_PACKET"
+
+        # Gate 1a: Session compatibility
+        try:
+            from backend.app.core.instruments import check_session_compatibility
+            sess_res = check_session_compatibility(symbol, mode="SCALP", ref_time_utc=now_dt)
+            if isinstance(sess_res, dict) and not sess_res.get("allowed", True):
+                sess_sw = check_session_compatibility(symbol, mode="SWING", ref_time_utc=now_dt)
+                if isinstance(sess_sw, dict) and not sess_sw.get("allowed", True):
+                    return False, f"GATE1_SESSION:{sess_res.get('reason', 'OUTSIDE_SESSION')}"
+        except Exception:
+            pass
+
+        # Gate 1b: High-impact news blackout
+        nb = getattr(packet, "news_blackout", None) or {}
+        if isinstance(nb, dict) and nb.get("is_blackout"):
+            return False, f"GATE1_NEWS_BLACKOUT:{nb.get('event_title', 'Tier-1')}"
+
+        # Gate 2a: ADR exhaustion (>= 85%)
+        try:
+            tf_bd = getattr(packet, "timeframe_breakdown", None) or {}
+            d1_bd = tf_bd.get("D1", {}) if isinstance(tf_bd, dict) else {}
+            adr14 = float(d1_bd.get("atr14", 0.0) or 0.0)
+            bid = float(getattr(packet, "bid", 0.0) or 0.0)
+            pdh = getattr(packet, "pdh", None)
+            pdl = getattr(packet, "pdl", None)
+            if adr14 > 0 and bid > 0 and pdh is not None and pdl is not None:
+                today_move = max(abs(bid - float(pdl)), abs(float(pdh) - bid))
+                adr_used_pct = (today_move / adr14) * 100.0
+                if adr_used_pct >= 85.0:
+                    return False, f"GATE2_ADR_EXHAUSTED:{adr_used_pct:.1f}%>=85%"
+        except Exception:
+            pass
+
+        # Gate 2b: Dealing-range extreme vs HTF bias (BUY > 85% or SELL < 15%)
+        try:
+            sh = getattr(packet, "short_horizon_targets", None) or {}
+            dr_pct = sh.get("dealing_range_pct")
+            htf_cons = str((getattr(packet, "htf_bias_consensus", None) or {}).get("consensus", "NEUTRAL")).upper()
+            if dr_pct is not None:
+                dr_val = float(dr_pct)
+                if htf_cons == "BULLISH" and dr_val > 85.0:
+                    return False, f"GATE2_DEALING_RANGE_EXTREME:BULLISH_AT_{dr_val:.1f}%"
+                if htf_cons == "BEARISH" and dr_val < 15.0:
+                    return False, f"GATE2_DEALING_RANGE_EXTREME:BEARISH_AT_{dr_val:.1f}%"
+        except Exception:
+            pass
+
+        return True, "OK"
+
+    def check_price_delta_skip(
+        self,
+        symbol: str,
+        cur_price: float,
+        atr: float,
+        m15_bar_time: Any,
+    ) -> Tuple[bool, str]:
+        """Skip Gemini if price moved < 0.3 * ATR AND no new M15 candle closed (reuse last verdict)."""
+        sym_u = symbol.rstrip("#").upper()
+        prev = self._last_scan_price_state.get(sym_u)
+        if not prev or cur_price <= 0 or atr <= 0 or m15_bar_time is None:
+            return False, ""
+        prev_price, prev_bar = prev
+        if str(prev_bar) == str(m15_bar_time) and abs(cur_price - prev_price) < (0.3 * atr):
+            return True, (
+                f"LOW_DELTA_REUSE: |{cur_price:.5f}-{prev_price:.5f}|={abs(cur_price - prev_price):.5f} "
+                f"< 0.3*ATR({0.3 * atr:.5f}) & same M15 bar {m15_bar_time}"
+            )
+        return False, ""
 
     def evaluate_kill_switches(
         self,
@@ -1418,8 +1508,73 @@ class LiveIntervalScheduler:
             if candle_time is not None:
                 self._last_scanned_candle_time[(symbol.rstrip("#").upper(), check_mode.upper(), exec_tf.upper())] = candle_time
 
-            # Phase 6.4: Stage A plan cache & NEUTRAL HTF skip for automated background scans
+            # Phase 6.4 + Token-Saving Pre-Gemini Gates (Gates 1-2, <0.3 ATR delta, daily radar budget)
+            _cur_bid = float(getattr(packet, "bid", 0.0) or 0.0) if packet else 0.0
+            _cur_atr = float(getattr(packet, "atr14", 0.0) or 0.0) if packet else 0.0
+            if _cur_atr <= 0 and packet and hasattr(packet, "timeframe_breakdown"):
+                _m15_b = (packet.timeframe_breakdown or {}).get("M15")
+                if isinstance(_m15_b, dict) and _m15_b.get("atr14"):
+                    _cur_atr = float(_m15_b["atr14"])
+
+            _has_armed_plan = False
+            try:
+                _clean_s = symbol.rstrip("#")
+                _armed_row = (
+                    db.query(TradePlan.id)
+                    .filter(
+                        (TradePlan.symbol == symbol)
+                        | (TradePlan.symbol == _clean_s)
+                        | (TradePlan.symbol == f"{_clean_s}#"),
+                        TradePlan.status == "ARMED",
+                    )
+                    .first()
+                )
+                _has_armed_plan = _armed_row is not None
+            except Exception:
+                _has_armed_plan = False
+
             if not bypass_circuit_breaker:
+                # 5a. Local Gates 1-2 BEFORE any Gemini call
+                _pre_ok, _pre_reason = self.check_pre_gemini_gates(symbol, packet, now)
+                if not _pre_ok:
+                    self._gemini_counters["skipped_pre_gates"] = self._gemini_counters.get("skipped_pre_gates", 0) + 1
+                    if symbol in self.pair_schedules:
+                        self.pair_schedules[symbol]["last_scan_ist"] = to_ist_str(now)
+                        self.pair_schedules[symbol]["last_decision"] = f"WAIT_{_pre_reason}"
+                        self.pair_schedules[symbol]["status"] = "PRE_GATE_SKIP"
+                    logger.info(f"[PRE_GATE_SKIP] {symbol}: {_pre_reason}")
+                    return None
+
+                # 5b. Skip if price moved < 0.3 * ATR and no new M15 close (reuse last verdict)
+                _delta_skip, _delta_reason = self.check_price_delta_skip(symbol, _cur_bid, _cur_atr, candle_time)
+                if _delta_skip:
+                    self._gemini_counters["skipped_low_delta"] = self._gemini_counters.get("skipped_low_delta", 0) + 1
+                    if symbol in self.pair_schedules:
+                        self.pair_schedules[symbol]["last_scan_ist"] = to_ist_str(now)
+                        self.pair_schedules[symbol]["last_decision"] = "REUSE_LAST_VERDICT"
+                        self.pair_schedules[symbol]["status"] = "LOW_DELTA_SKIP"
+                    logger.info(f"[GEMINI_SKIP_LOW_DELTA] {symbol}: {_delta_reason}")
+                    return None
+
+                # 5c. Daily radar token budget (default 1.5M); when hit, only rescan pairs with ARMED plans
+                try:
+                    from backend.app.ai_brain.usage_tracker import get_daily_radar_tokens
+                    _radar_budget = int(getattr(st, "radar_daily_token_budget", 1500000) or 1500000) if st else 1500000
+                    _radar_used = get_daily_radar_tokens(db=db)
+                    if _radar_used >= _radar_budget and not _has_armed_plan:
+                        self._gemini_counters["skipped_budget"] = self._gemini_counters.get("skipped_budget", 0) + 1
+                        if symbol in self.pair_schedules:
+                            self.pair_schedules[symbol]["last_scan_ist"] = to_ist_str(now)
+                            self.pair_schedules[symbol]["last_decision"] = "SKIP_RADAR_BUDGET"
+                            self.pair_schedules[symbol]["status"] = "BUDGET_CAPPED"
+                        logger.info(
+                            f"[RADAR_BUDGET_SKIP] {symbol}: {_radar_used:,}/{_radar_budget:,} tokens used today and no ARMED plan."
+                        )
+                        return None
+                except Exception as _bud_err:
+                    logger.debug(f"Radar token budget check note: {_bud_err}")
+
+                # 5d. Stage A plan cache & NEUTRAL HTF skip
                 _htf_cons_64 = (getattr(packet, "htf_bias_consensus", None) or {}).get("consensus", "NEUTRAL") if packet else "NEUTRAL"
                 _sh_64 = getattr(packet, "short_horizon_targets", None) or {}
                 _skip_gem, _skip_reason = self.check_gemini_skip_policy(
@@ -1438,13 +1593,42 @@ class LiveIntervalScheduler:
                 db.close()
                 db = None
 
-            # 6. Analyze with GeminiSupervisor
+            # 6. Two-Tier Gemini Analysis: SCREEN first (unless ARMED plan or manual bypass), then DECISION
+            if not bypass_circuit_breaker and not _has_armed_plan:
+                self._gemini_counters["screen_calls"] = self._gemini_counters.get("screen_calls", 0) + 1
+                screen_res = await gemini_supervisor.screen_pair(
+                    packet=packet,
+                    account_type=active_account,
+                    db=db if not close_db else None,
+                    call_purpose="SCREEN_SCAN",
+                )
+                if _cur_bid > 0 and candle_time is not None:
+                    self._last_scan_price_state[symbol.rstrip("#").upper()] = (_cur_bid, candle_time)
+                if not screen_res.get("setup_present"):
+                    self._gemini_counters["skipped_screen_no_setup"] = (
+                        self._gemini_counters.get("skipped_screen_no_setup", 0) + 1
+                    )
+                    if symbol in self.pair_schedules:
+                        self.pair_schedules[symbol]["last_scan_ist"] = to_ist_str(now)
+                        self.pair_schedules[symbol]["last_decision"] = (
+                            f"WAIT_SCREEN({screen_res.get('bias', 'NEUTRAL')})"
+                        )
+                        self.pair_schedules[symbol]["status"] = "SCREEN_NO_SETUP"
+                    logger.info(
+                        f"[SCREEN_SKIP] {symbol}: bias={screen_res.get('bias')} setup_present=False "
+                        f"zone={screen_res.get('zone')} (Decision model skipped)"
+                    )
+                    return None
+
             self._gemini_counters["total_calls"] += 1
+            self._gemini_counters["decision_calls"] = self._gemini_counters.get("decision_calls", 0) + 1
             report = await gemini_supervisor.analyze_pair(
                 packet=packet,
                 account_type=active_account,
                 db=db if not close_db else None,
             )
+            if _cur_bid > 0 and candle_time is not None:
+                self._last_scan_price_state[symbol.rstrip("#").upper()] = (_cur_bid, candle_time)
             if candle_time is not None and report is not None:
                 self._stage_a_plan_cache[(symbol.rstrip("#").upper(), str(candle_time))] = int(getattr(report, "id", 0) or 0)
                 if len(self._stage_a_plan_cache) > 500:
