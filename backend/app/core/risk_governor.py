@@ -67,8 +67,83 @@ DEFAULT_MAX_NET_CCY_EXPOSURE = 2
 DEFAULT_CORR_THRESHOLD = 0.80
 DEFAULT_LIVE_SMALL_RISK_PCT = 0.10
 DEFAULT_EA_BACKSTOP_EXTRA_PCT = 1.0
+# Hard per-trade / daily-DD ceilings (SSOT). AppSettings + UI may only go at or below these.
+HARD_MAX_SCALP_RISK_PCT = 0.50
+HARD_MAX_SWING_RISK_PCT = 1.00
+HARD_MAX_DAILY_DD_LIMIT_PCT = 2.0
+DEFAULT_SCALP_RISK_PCT = HARD_MAX_SCALP_RISK_PCT
+DEFAULT_SWING_RISK_PCT = HARD_MAX_SWING_RISK_PCT
 # An equity-derived drawdown breach must be seen on this many consecutive checks before an auto-HALT.
 DD_BREACH_CONFIRMATIONS = 2
+
+
+def style_risk_ceiling(mode: str, st: Optional[AppSettings] = None) -> float:
+    """SSOT per-trade risk % ceiling for SCALP/SWING (AppSettings capped by hard max)."""
+    mode_u = str(mode or "SCALP").upper()
+    hard = HARD_MAX_SWING_RISK_PCT if mode_u == "SWING" else HARD_MAX_SCALP_RISK_PCT
+    default = DEFAULT_SWING_RISK_PCT if mode_u == "SWING" else DEFAULT_SCALP_RISK_PCT
+    if st is None:
+        return float(hard)
+    raw = getattr(st, "swing_risk_pct" if mode_u == "SWING" else "scalp_risk_pct", None)
+    try:
+        configured = float(raw) if raw is not None else float(default)
+    except (TypeError, ValueError):
+        configured = float(default)
+    if configured <= 0:
+        configured = float(default)
+    return round(min(configured, hard), 4)
+
+
+def resolve_trade_risk_pct(
+    mode: str,
+    *,
+    st: Optional[AppSettings] = None,
+    pair_risk_pct: Optional[float] = None,
+    risk_pct_override: Optional[float] = None,
+) -> float:
+    """Single sizing resolver: min(pair, AppSettings style ceiling, hard max, optional override)."""
+    ceiling = style_risk_ceiling(mode, st)
+    risk = ceiling
+    if pair_risk_pct is not None:
+        try:
+            pair_val = float(pair_risk_pct)
+        except (TypeError, ValueError):
+            pair_val = ceiling
+        if pair_val > 0:
+            risk = min(ceiling, pair_val)
+    if risk_pct_override is not None:
+        try:
+            ov = float(risk_pct_override)
+        except (TypeError, ValueError):
+            ov = 0.0
+        if ov > 0:
+            risk = min(risk, ov) if risk > 0 else ov
+    return round(max(0.0, min(risk, ceiling)), 4)
+
+
+def validate_risk_lock_caps(
+    *,
+    scalp_risk_pct: Optional[float] = None,
+    swing_risk_pct: Optional[float] = None,
+    daily_dd_limit_pct: Optional[float] = None,
+) -> Optional[str]:
+    """Return an error message if a UI/API risk lock exceeds the hard ceiling; else None."""
+    if scalp_risk_pct is not None and float(scalp_risk_pct) > HARD_MAX_SCALP_RISK_PCT + 1e-9:
+        return (
+            f"scalp_risk_pct {float(scalp_risk_pct):.2f}% exceeds hard max "
+            f"{HARD_MAX_SCALP_RISK_PCT:.2f}% (per-trade ceiling)."
+        )
+    if swing_risk_pct is not None and float(swing_risk_pct) > HARD_MAX_SWING_RISK_PCT + 1e-9:
+        return (
+            f"swing_risk_pct {float(swing_risk_pct):.2f}% exceeds hard max "
+            f"{HARD_MAX_SWING_RISK_PCT:.2f}% (per-trade ceiling)."
+        )
+    if daily_dd_limit_pct is not None and float(daily_dd_limit_pct) > HARD_MAX_DAILY_DD_LIMIT_PCT + 1e-9:
+        return (
+            f"daily_dd_limit_pct {float(daily_dd_limit_pct):.2f}% exceeds hard max "
+            f"{HARD_MAX_DAILY_DD_LIMIT_PCT:.2f}%."
+        )
+    return None
 
 
 def clamp_adaptive_risk_multiplier(multiplier: float) -> float:
@@ -496,8 +571,12 @@ class RiskGovernor:
                 effective_max_dollar_risk=0.0,
             )
 
-        base_risk_pct = max(0.0, float(proposed_risk_pct))
+        # Clamp proposed risk to the same AppSettings style ceiling the order executor uses.
+        style_ceiling = style_risk_ceiling(mode, st)
+        base_risk_pct = max(0.0, min(float(proposed_risk_pct), style_ceiling))
         sized_down = False
+        if float(proposed_risk_pct) > style_ceiling + 1e-9:
+            sized_down = True
         if (lifecycle_stage or "").upper() == "LIVE_SMALL":
             if base_risk_pct > cfg.live_small_risk_pct:
                 base_risk_pct = cfg.live_small_risk_pct

@@ -44,11 +44,11 @@ def test_settings_endpoints(client):
     assert data["id"] == 1
     assert "gemini_api_key_masked" in data
 
-    # PUT settings
+    # PUT settings (must stay within hard ceilings: scalp<=0.50, swing<=1.00)
     update_payload = {
         "execution_mode": "COPILOT",
-        "scalp_risk_pct": 0.75,
-        "swing_risk_pct": 1.25,
+        "scalp_risk_pct": 0.50,
+        "swing_risk_pct": 1.00,
     }
     put_res = client.put("/api/settings", json=update_payload)
     assert put_res.status_code == 200
@@ -57,8 +57,13 @@ def test_settings_endpoints(client):
     get_res = client.get("/api/settings")
     updated_data = get_res.json()
     assert updated_data["execution_mode"] == "COPILOT"
-    assert updated_data["scalp_risk_pct"] == 0.75
-    assert updated_data["swing_risk_pct"] == 1.25
+    assert updated_data["scalp_risk_pct"] == 0.50
+    assert updated_data["swing_risk_pct"] == 1.00
+
+    # Values above hard ceilings must be rejected (not silently applied)
+    over_res = client.put("/api/settings", json={"scalp_risk_pct": 0.75})
+    assert over_res.status_code == 400
+    assert "scalp_risk_pct" in str(over_res.json().get("detail", ""))
 
 
 def test_accounts_endpoints(client):

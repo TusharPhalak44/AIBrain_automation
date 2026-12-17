@@ -37,7 +37,7 @@ from backend.app.core.instruments import (
     resolve_mt5_symbol,
 )
 from backend.app.core.risk_engine import risk_engine
-from backend.app.core.risk_governor import clamp_adaptive_risk_multiplier
+from backend.app.core.risk_governor import clamp_adaptive_risk_multiplier, resolve_trade_risk_pct
 from backend.app.db.models import AppSettings, TradeLedger, TradingPairBot
 from backend.app.mt5_bridge.connector import mt5_connector
 from backend.app.mt5_bridge.mt5_actor import PriorityLevel, mt5_actor
@@ -265,12 +265,14 @@ class OrderExecutor:
                 message=div_reason,
             )
 
-        # Read settings & risk parameters once
+        # Read settings & risk parameters once (SSOT: AppSettings style ceiling + pair, hard-capped)
         risk_pct = 0.50
         paper_trading_enabled = False
         max_dollar_risk = 50.0
         micro_eq_thresh = 250.0
         micro_max_pct = 5.0
+        st_cfg = None
+        pair_risk = None
         if db is not None:
             st_cfg = db.query(AppSettings).filter_by(id=1).populate_existing().first()
             if st_cfg:
@@ -282,10 +284,13 @@ class OrderExecutor:
                 (TradingPairBot.symbol == symbol) | (TradingPairBot.symbol == f"{symbol}#")
             ).first()
             if p_bot:
-                risk_pct = float(p_bot.risk_pct_scalp if mode_u == "SCALP" else p_bot.risk_pct_swing)
-        if risk_pct_override is not None and float(risk_pct_override) > 0:
-            # Only ever reduce versus the pair's configured risk, never increase it.
-            risk_pct = min(risk_pct, float(risk_pct_override)) if risk_pct > 0 else float(risk_pct_override)
+                pair_risk = float(p_bot.risk_pct_scalp if mode_u == "SCALP" else p_bot.risk_pct_swing)
+        risk_pct = resolve_trade_risk_pct(
+            mode_u,
+            st=st_cfg,
+            pair_risk_pct=pair_risk,
+            risk_pct_override=risk_pct_override,
+        )
 
         # Rule 3: Bounded adaptive risk multiplier strictly in [0.0, 1.0] (reduce-only)
         clamped_mult = clamp_adaptive_risk_multiplier(risk_multiplier)

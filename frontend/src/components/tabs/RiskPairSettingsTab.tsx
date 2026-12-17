@@ -350,7 +350,7 @@ export const RiskPairSettingsTab: React.FC<RiskPairSettingsTabProps> = ({
             <div className="flex justify-between items-center py-1 border-b border-slate-900">
               <span className="text-slate-400">Daily Drawdown Limit:</span>
               <span className="font-bold text-rose-400">
-                -{fmtPct(appSettings?.daily_dd_limit_pct ?? 2.5)} Daily Soft-Stop
+                -{fmtPct(appSettings?.daily_dd_limit_pct ?? 2.0)} Daily Soft-Stop
               </span>
             </div>
             <div className="flex justify-between items-center py-1 border-b border-slate-900">

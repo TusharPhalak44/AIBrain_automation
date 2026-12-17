@@ -192,7 +192,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setScalpRiskPct(data.scalp_risk_pct ?? 0.5);
       setSwingRiskPct(data.swing_risk_pct ?? 1.0);
       setMaxMarginUsagePct(data.max_margin_usage_pct ?? 18.0);
-      setDailyDDPct(data.daily_dd_limit_pct ?? 2.5);
+      setDailyDDPct(data.daily_dd_limit_pct ?? 2.0);
       setWeeklyDDPct(data.weekly_dd_limit_pct ?? 5.0);
       setPaperTradingEnabled(Boolean(data.paper_trading_enabled));
       setKillDisconnectSec(data.kill_switch_mt5_disconnect_sec ?? 120);

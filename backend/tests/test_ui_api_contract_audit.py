@@ -175,12 +175,17 @@ def test_settings_routes(client):
     payload = {
         "execution_mode": "COPILOT",
         "max_margin_usage_pct": 18.0,
-        "daily_dd_limit_pct": 2.5,
+        "daily_dd_limit_pct": 2.0,
         "gemini_live_model": "gemini-2.5-flash",
     }
     res_post = client.post("/api/settings", json=payload)
     assert res_post.status_code == 200
     assert res_post.json()["execution_mode"] == "COPILOT"
+
+    # daily DD above 2.0% hard max must be rejected
+    reject = client.post("/api/settings", json={"daily_dd_limit_pct": 2.5})
+    assert reject.status_code == 400
+    assert "daily_dd_limit_pct" in str(reject.json().get("detail", ""))
 
     # PUT settings update (alias)
     res_put = client.put("/api/settings", json={"execution_mode": "COPILOT"})

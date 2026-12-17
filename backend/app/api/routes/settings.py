@@ -182,11 +182,21 @@ def get_settings(db: Session = Depends(get_db)):
 
 
 def _apply_settings_update(payload: SettingsUpdateSchema, db: Session) -> AppSettings:
+    from backend.app.core.risk_governor import validate_risk_lock_caps
+
     st = db.query(AppSettings).filter_by(id=1).first()
     if not st:
         st = AppSettings(id=1, execution_mode="COPILOT")
         db.add(st)
         db.commit()
+
+    risk_err = validate_risk_lock_caps(
+        scalp_risk_pct=payload.scalp_risk_pct,
+        swing_risk_pct=payload.swing_risk_pct,
+        daily_dd_limit_pct=payload.daily_dd_limit_pct,
+    )
+    if risk_err:
+        raise HTTPException(status_code=400, detail=risk_err)
 
     if payload.execution_mode is not None and payload.execution_mode.strip():
         mode_u = payload.execution_mode.strip().upper()

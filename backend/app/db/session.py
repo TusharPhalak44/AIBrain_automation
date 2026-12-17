@@ -404,6 +404,26 @@ def init_db(bind_engine=None) -> None:
             if not existing_settings.gemini_forensic_model or "gemini-2.5" in existing_settings.gemini_forensic_model or "gemini-2.0" in existing_settings.gemini_forensic_model or "gemini-3.1-pro" in existing_settings.gemini_forensic_model:
                 existing_settings.gemini_forensic_model = "gemini-3.8-flash"
                 changed = True
+            # Clamp legacy inflated risk locks down to Section-7 hard ceilings (SSOT).
+            try:
+                from backend.app.core.risk_governor import (
+                    HARD_MAX_DAILY_DD_LIMIT_PCT,
+                    HARD_MAX_SCALP_RISK_PCT,
+                    HARD_MAX_SWING_RISK_PCT,
+                )
+                from decimal import Decimal as _Dec
+
+                if float(existing_settings.scalp_risk_pct or 0) > HARD_MAX_SCALP_RISK_PCT + 1e-9:
+                    existing_settings.scalp_risk_pct = _Dec(str(HARD_MAX_SCALP_RISK_PCT))
+                    changed = True
+                if float(existing_settings.swing_risk_pct or 0) > HARD_MAX_SWING_RISK_PCT + 1e-9:
+                    existing_settings.swing_risk_pct = _Dec(str(HARD_MAX_SWING_RISK_PCT))
+                    changed = True
+                if float(existing_settings.daily_dd_limit_pct or 0) > HARD_MAX_DAILY_DD_LIMIT_PCT + 1e-9:
+                    existing_settings.daily_dd_limit_pct = _Dec(str(HARD_MAX_DAILY_DD_LIMIT_PCT))
+                    changed = True
+            except Exception:
+                pass
             if changed:
                 session.commit()
 

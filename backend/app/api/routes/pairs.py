@@ -202,10 +202,39 @@ def update_pair(symbol: str, payload: PairUpdateSchema, db: Session = Depends(ge
         pair.swing_enabled = payload.swing_enabled
     if payload.scan_interval_sec is not None:
         pair.scan_interval_sec = payload.scan_interval_sec
-    if payload.risk_pct_scalp is not None:
-        pair.risk_pct_scalp = Decimal(str(payload.risk_pct_scalp))
-    if payload.risk_pct_swing is not None:
-        pair.risk_pct_swing = Decimal(str(payload.risk_pct_swing))
+    if payload.risk_pct_scalp is not None or payload.risk_pct_swing is not None:
+        from backend.app.core.risk_governor import (
+            HARD_MAX_SCALP_RISK_PCT,
+            HARD_MAX_SWING_RISK_PCT,
+            style_risk_ceiling,
+        )
+        from backend.app.db.models import AppSettings
+
+        st = db.query(AppSettings).filter_by(id=1).first()
+        scalp_ceil = style_risk_ceiling("SCALP", st)
+        swing_ceil = style_risk_ceiling("SWING", st)
+        if payload.risk_pct_scalp is not None:
+            val = float(payload.risk_pct_scalp)
+            if val > min(scalp_ceil, HARD_MAX_SCALP_RISK_PCT) + 1e-9:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"risk_pct_scalp {val:.2f}% exceeds scalp ceiling "
+                        f"{min(scalp_ceil, HARD_MAX_SCALP_RISK_PCT):.2f}%."
+                    ),
+                )
+            pair.risk_pct_scalp = Decimal(str(payload.risk_pct_scalp))
+        if payload.risk_pct_swing is not None:
+            val = float(payload.risk_pct_swing)
+            if val > min(swing_ceil, HARD_MAX_SWING_RISK_PCT) + 1e-9:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"risk_pct_swing {val:.2f}% exceeds swing ceiling "
+                        f"{min(swing_ceil, HARD_MAX_SWING_RISK_PCT):.2f}%."
+                    ),
+                )
+            pair.risk_pct_swing = Decimal(str(payload.risk_pct_swing))
     if payload.max_spread_points is not None:
         pair.max_spread_points = payload.max_spread_points
 

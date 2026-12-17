@@ -75,15 +75,18 @@ def test_app_settings_model_migration(db_session):
 
 def test_test_gemini_endpoint_direct_target_model(client, db_session):
     """Verify POST /api/settings/test-gemini tests the target model directly using v1beta."""
-    with patch("backend.app.api.routes.settings.genai.Client") as mock_client_cls:
-        mock_instance = MagicMock()
-        mock_client_cls.return_value = mock_instance
+    mock_instance = MagicMock()
+    mock_resp = MagicMock()
+    mock_resp.text = "CONNECTED"
+    mock_instance.models.generate_content.return_value = mock_resp
+    captured = {}
 
-        mock_resp = MagicMock()
-        mock_resp.text = "CONNECTED"
-        mock_instance.models.generate_content.return_value = mock_resp
+    def _fake_build(api_key: str, prefer_vertex: bool = False):
+        captured["api_key"] = api_key
+        captured["prefer_vertex"] = prefer_vertex
+        return mock_instance, "AI_STUDIO"
 
-        # Test with explicit gemini-3.8-flash model
+    with patch("backend.app.api.routes.settings.build_gemini_client", side_effect=_fake_build):
         payload = {
             "api_key": "AIzaSyFakeKeyForTest123",
             "model": "models/gemini-3.8-flash",
@@ -95,12 +98,8 @@ def test_test_gemini_endpoint_direct_target_model(client, db_session):
         assert data["ok"] is True
         assert data["tested_model"] == "gemini-3.8-flash"
         assert data["model"] == "gemini-3.8-flash"
-
-        # Verify Client was initialized with v1beta
-        mock_client_cls.assert_called_with(
-            api_key="AIzaSyFakeKeyForTest123",
-            http_options={"api_version": "v1beta"},
-        )
+        assert captured["api_key"] == "AIzaSyFakeKeyForTest123"
+        assert captured["prefer_vertex"] is False
         mock_instance.models.generate_content.assert_called_with(
             model="gemini-3.8-flash",
             contents="State 'CONNECTED' in one word.",
@@ -109,11 +108,13 @@ def test_test_gemini_endpoint_direct_target_model(client, db_session):
 
 def test_test_gemini_endpoint_reports_exact_error_without_silent_fallback(client):
     """Verify that if the requested model returns an error, it is returned without masking."""
-    with patch("backend.app.api.routes.settings.genai.Client") as mock_client_cls:
-        mock_instance = MagicMock()
-        mock_client_cls.return_value = mock_instance
-        mock_instance.models.generate_content.side_effect = Exception("503 Service Unavailable")
+    mock_instance = MagicMock()
+    mock_instance.models.generate_content.side_effect = Exception("503 Service Unavailable")
 
+    with patch(
+        "backend.app.api.routes.settings.build_gemini_client",
+        return_value=(mock_instance, "AI_STUDIO"),
+    ):
         payload = {
             "api_key": "AIzaSyFakeKeyForTest123",
             "model": "gemini-3.8-flash",

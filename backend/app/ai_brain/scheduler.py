@@ -824,12 +824,12 @@ class LiveIntervalScheduler:
         # [FIX] Previously every open trade counted as a flat 0.50% even though SWING trades risk 1.00%
         # by default, so the 2.50% portfolio ceiling under-counted real open risk (up to 2x).
         st_risk = db.query(AppSettings).filter_by(id=1).first()
-        from backend.app.core.risk_governor import RiskGovernorConfig
+        from backend.app.core.risk_governor import RiskGovernorConfig, style_risk_ceiling
         _rg_cfg = RiskGovernorConfig.from_settings(st_risk)
         _max_open_risk_pct = float(_rg_cfg.max_total_open_risk_pct)
         _active_acc = st_risk.active_account_type if st_risk else "DEMO"
-        _scalp_r = float(st_risk.scalp_risk_pct) if (st_risk and st_risk.scalp_risk_pct is not None) else 0.50
-        _swing_r = float(st_risk.swing_risk_pct) if (st_risk and st_risk.swing_risk_pct is not None) else 1.00
+        _scalp_r = style_risk_ceiling("SCALP", st_risk)
+        _swing_r = style_risk_ceiling("SWING", st_risk)
         _acc_snap_cap = account_state_service.get_account_state(db=db, account_type=_active_acc, now_dt=now_utc())
         if _acc_snap_cap.equity > 0:
             from backend.app.ai_brain.portfolio_risk import compute_open_portfolio_risk
@@ -1148,8 +1148,9 @@ class LiveIntervalScheduler:
         st = db.query(AppSettings).filter_by(id=1).first()
         active_type = st.active_account_type if st else "DEMO"
         scan_int_min = round(float(st.global_scan_interval_sec or 300) / 60.0, 1) if st else 3.0
-        scalp_risk = float(st.scalp_risk_pct) if st and st.scalp_risk_pct is not None else 0.50
-        swing_risk = float(st.swing_risk_pct) if st and st.swing_risk_pct is not None else 1.00
+        from backend.app.core.risk_governor import style_risk_ceiling
+        scalp_risk = style_risk_ceiling("SCALP", st)
+        swing_risk = style_risk_ceiling("SWING", st)
 
         from backend.app.core.risk_governor import RiskGovernorConfig
         from backend.app.ai_brain.portfolio_risk import compute_open_portfolio_risk
@@ -1959,7 +1960,12 @@ class LiveIntervalScheduler:
                 tp2 = sel.tp2
                 magic = 1001 if mode == "SCALP" else 2001
 
-                risk_pct = float(pair.risk_pct_scalp if mode == "SCALP" else pair.risk_pct_swing)
+                from backend.app.core.risk_governor import resolve_trade_risk_pct
+                risk_pct = resolve_trade_risk_pct(
+                    mode,
+                    st=st,
+                    pair_risk_pct=float(pair.risk_pct_scalp if mode == "SCALP" else pair.risk_pct_swing),
+                )
                 # Phase 3.6: Bounded adaptive risk multiplier in [0.25, 1.0] (ONLY reduces risk, never increases)
                 if getattr(st, "adaptive_risk_enabled", True):
                     try:
@@ -2755,7 +2761,12 @@ class LiveIntervalScheduler:
             if target_meta:
                 plan_meta.update(target_meta)
 
-            risk_pct = float(pair.risk_pct_scalp if mode == "SCALP" else pair.risk_pct_swing)
+            from backend.app.core.risk_governor import resolve_trade_risk_pct
+            risk_pct = resolve_trade_risk_pct(
+                mode,
+                st=st,
+                pair_risk_pct=float(pair.risk_pct_scalp if mode == "SCALP" else pair.risk_pct_swing),
+            )
             # [FIX] The M1-trigger route ignored the scorecard PAUSE and the adaptive risk multiplier that the
             # live-scan route applies, so a paused/poorly-performing cell could still trade at full risk via plans.
             if st is None or getattr(st, "adaptive_risk_enabled", True):

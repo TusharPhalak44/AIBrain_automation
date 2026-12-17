@@ -92,6 +92,39 @@ def temp_spool_file(tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def block_real_gemini_network(monkeypatch):
+    """Never let pytest hit generativelanguage.googleapis.com (blocks 401 noise in app.log)."""
+    from unittest.mock import MagicMock
+
+    def _fake_client(*args, **kwargs):
+        client = MagicMock()
+        client.vertexai = bool(kwargs.get("vertexai", False))
+        resp = MagicMock()
+        resp.text = "CONNECTED"
+        resp.usage_metadata = None
+        client.models.generate_content.return_value = resp
+        client.models.list.return_value = []
+        return client
+
+    monkeypatch.setattr("google.genai.Client", _fake_client)
+    monkeypatch.setattr("backend.app.ai_brain.gemini_supervisor.genai.Client", _fake_client)
+    try:
+        monkeypatch.setattr("backend.app.api.routes.settings.genai.Client", _fake_client)
+    except Exception:
+        pass
+    # Clear any cached live clients so tests cannot reuse a real connection.
+    try:
+        from backend.app.ai_brain.gemini_supervisor import gemini_supervisor
+        gemini_supervisor._client = None
+        gemini_supervisor._screen_client = None
+        gemini_supervisor._cached_api_key = None
+        gemini_supervisor._cached_screen_api_key = None
+    except Exception:
+        pass
+    yield
+
+
+@pytest.fixture(autouse=True)
 def reset_scheduler_state():
     """Ensure singleton scheduler, RiskGovernor, and AppSettings mode do not leak between tests."""
     from backend.app.ai_brain.scheduler import scheduler
