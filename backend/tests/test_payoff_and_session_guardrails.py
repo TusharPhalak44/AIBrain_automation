@@ -164,19 +164,32 @@ def test_blended_rr_validation_in_risk_engine():
     )
     assert ok is True, msg
 
-    # Reject if TP2 is too shallow (< 2.20R) even when TP1 >= 1.25R
-    ok_bad_tp2, msg_bad_tp2 = risk_engine.validate_trade_geometry_and_rr(
+    # TP2 alone does NOT block if TP1 >= floor and Blended >= floor (1.32*0.7 + 1.65*0.3 = 1.42R >= 1.20R)
+    ok_shallow_tp2, msg_shallow_tp2 = risk_engine.validate_trade_geometry_and_rr(
         direction="BUY",
         entry=100.0,
         sl=98.5,
         tp1=102.0,
-        tp2=102.5,  # 1.66R < 2.20R
+        tp2=102.5,
         mode="SCALP",
         current_spread_price=0.02,
         ltf_atr_14=1.0,
     )
-    assert ok_bad_tp2 is False
-    assert "TP2 R:R" in msg_bad_tp2
+    assert ok_shallow_tp2 is True, msg_shallow_tp2
+
+    # Reject SWING when Blended < 1.50R (TP1=1.33R >= 1.30R, TP2=1.45R -> Blended=1.37R < 1.50R)
+    ok_bad_blended, msg_bad_blended = risk_engine.validate_trade_geometry_and_rr(
+        direction="BUY",
+        entry=100.0,
+        sl=98.5,
+        tp1=102.02,
+        tp2=102.20,
+        mode="SWING",
+        current_spread_price=0.02,
+        ltf_atr_14=1.0,
+    )
+    assert ok_bad_blended is False
+    assert "Blended Expectancy R:R" in msg_bad_blended
 
 
 def test_immutable_initial_sl_r_multiple_and_export_digits(db_session):
