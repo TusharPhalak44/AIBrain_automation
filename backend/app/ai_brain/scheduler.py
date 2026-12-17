@@ -1480,7 +1480,7 @@ class LiveIntervalScheduler:
                 self.pair_schedules[symbol]["last_decision"] = report.decision
                 self.pair_schedules[symbol]["status"] = "IDLE"
 
-            if report.decision == "WAIT":
+            if report.decision == "WAIT" and not report.upcoming_setup_json:
                 return report
 
             # Re-acquire DB connection for post-analysis routing
@@ -1622,7 +1622,10 @@ class LiveIntervalScheduler:
                             f"zone [{z_low}, {z_high}], src={'RADAR_WAIT' if _has_directional_radar else 'PRE_TRIGGER'})."
                         )
                 except Exception as plan_err:
-                    logger.debug(f"TradePlan arming note for {symbol}: {plan_err}")
+                    logger.warning(f"TradePlan arming note for {symbol}: {plan_err}")
+
+            if report and report.decision == "WAIT":
+                return report
 
             # Candidate trade approved for execution or staging (Phase 2 Signal Bus -> Arbiter -> Lock -> GateChain -> OrderExecutor)
             if report.decision.startswith("EXECUTE") or report.decision in ("PLACE_LIMIT", "STAGE_PENDING"):
@@ -2552,6 +2555,23 @@ class LiveIntervalScheduler:
                     logger.debug(f"Adaptive risk note on plan {symbol}: {_ar_err}")
             digits = int(pair.digits or 2)
             spread_price = spread_points * get_point_size(symbol, digits=digits)
+
+            # Re-check Dealing Range hard guardrail at trigger time (no bypass for WAIT+radar plans)
+            _dr_pct_trig = float(plan_meta.get("dealing_range_pct", 50.0) or 50.0)
+            _arch_trig = str(plan.setup_archetype or "NONE").upper()
+            if _arch_trig != "RANGE_EXTREME_FADE":
+                if direction == "BUY" and _dr_pct_trig > 85.0:
+                    return {
+                        "dispatched": False,
+                        "status": "BLOCKED_DEALING_RANGE",
+                        "reason": f"Dealing range {_dr_pct_trig:.1f}% (>85% extreme premium) blocks BUY at trigger time.",
+                    }
+                if direction == "SELL" and _dr_pct_trig < 15.0:
+                    return {
+                        "dispatched": False,
+                        "status": "BLOCKED_DEALING_RANGE",
+                        "reason": f"Dealing range {_dr_pct_trig:.1f}% (<15% extreme discount) blocks SELL at trigger time.",
+                    }
 
             cand = TradeCandidate(
                 symbol=symbol,
