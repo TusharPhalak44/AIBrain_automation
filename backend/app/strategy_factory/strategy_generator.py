@@ -1806,10 +1806,16 @@ class StrategyGenerator:
             f"tp2_r>={MIN_TP2_RR_SCALP:.2f}; SWING tp1_r>={MIN_TP1_RR_SWING:.2f} (set >= {MIN_TP1_RR_SWING+0.15:.2f}), "
             f"tp2_r>={MIN_TP2_RR_SWING:.2f}.\n"
         )
+        from backend.app.strategy_factory.setup_dsl import get_allowed_top_level_dsl_keys
+        _allowed_keys_line = (
+            f"ALLOWED_TOP_KEYS ONLY: {','.join(get_allowed_top_level_dsl_keys())} "
+            "(FORBIDDEN: setup_name, setup_id, execution_tf, trade_mode, version, direction, comment).\n"
+        )
         prompt = (
             "Quant researcher: invent ONE causal Building-Block DSL setup. STRICT RAW JSON ONLY (no code/fences).\n"
             f"TARGET: symbol={target_symbol} signal_tf={target_tf}; mode=SCALP|SWING; aim for high trade frequency.\n"
             f"{_rr_line}"
+            f"{_allowed_keys_line}"
             f"HARD_DONT_RULES:\n{dont_block}\n"
             f"{summary_block}"
             f"{existing_line}"

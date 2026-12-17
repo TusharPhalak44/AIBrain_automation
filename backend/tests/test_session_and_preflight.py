@@ -474,3 +474,69 @@ def test_m1_trigger_funnel_diagnostics_and_htf_targets_passed(db_session, monkey
     assert captured.get("df_h4") is df_h4
     assert captured.get("dispatched") is True
 
+
+def test_swing_blended_rr_passes_without_tp2_alone_blocking():
+    from backend.app.core.risk_engine import MIN_BLENDED_RR_SWING, risk_engine
+
+    assert MIN_BLENDED_RR_SWING == 1.50
+    # SWING BUY: entry=100, sl=90 (dist=10), tp1=114.5 (net 1.45R >= 1.30R), tp2=117.0 (net 1.70R < 2.00R)
+    # Blended = 0.70*1.45 + 0.30*1.70 = 1.525R >= 1.50R -> MUST PASS!
+    ok, msg = risk_engine.validate_trade_geometry_and_rr(
+        direction="BUY",
+        entry=100.0,
+        sl=90.0,
+        tp1=114.5,
+        tp2=117.0,
+        current_spread_price=0.0,
+        ltf_atr_14=5.0,
+        mode="SWING",
+        symbol="EURUSD#",
+    )
+    assert ok is True, msg
+
+    # Blended = 0.70*1.35 + 0.30*1.50 = 1.395R < 1.50R -> MUST FAIL!
+    ok2, msg2 = risk_engine.validate_trade_geometry_and_rr(
+        direction="BUY",
+        entry=100.0,
+        sl=90.0,
+        tp1=113.5,
+        tp2=115.0,
+        current_spread_price=0.0,
+        ltf_atr_14=5.0,
+        mode="SWING",
+        symbol="EURUSD#",
+    )
+    assert ok2 is False and "Blended Expectancy R:R" in msg2
+
+
+def test_dsl_unknown_key_auto_map_repair_and_prompt_allowlist():
+    from backend.app.strategy_factory.setup_dsl import get_allowed_top_level_dsl_keys, normalize_dsl_setup
+    from backend.app.strategy_factory.strategy_generator import StrategyGenerator
+
+    raw = {
+        "setup_name": "Gold Sweep Test",
+        "setup_id": "gold_sweep_01",
+        "version": "1.0",
+        "execution_tf": "M1",
+        "trade_mode": "SWING",
+        "symbol": "GOLD#",
+        "signal_tf": "H1",
+        "session_window": "LONDON",
+        "entry_trigger": {"kind": "SWEEP_RECLAIM", "lookback": 20, "wick_ratio_min": 0.4},
+        "filters": [],
+        "sl_profile": {"sl_mode": "ATR_MULT", "atr_period": 14, "atr_mult": 1.5},
+        "tp_profile": {"tp_mode": "FIXED_R", "tp1_r": 1.5, "tp2_r": 2.5, "partial_pct_at_tp1": 70},
+        "exit_profile": {"trail_mode": "ATR_CHANDELIER", "be_trigger_r": 0.8, "be_offset_r": 0.05, "chandelier_atr_mult": 2.2, "time_stop_bars": 0, "weekend_triple_swap_exit": False},
+    }
+    res = normalize_dsl_setup(raw)
+    assert res.ok is True, res.error
+    assert res.spec.name == "Gold Sweep Test"
+    assert res.spec.mode == "SWING"
+
+    gen = StrategyGenerator()
+    p = gen._build_new_setup_prompt(target_symbol="GOLD#", target_tf="H1", context={}, existing_setups=[])
+    assert "ALLOWED_TOP_KEYS ONLY:" in p
+    for k in get_allowed_top_level_dsl_keys():
+        assert k in p
+
+

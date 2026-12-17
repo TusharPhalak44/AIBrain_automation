@@ -545,6 +545,44 @@ def dsl_spec_to_public_dict(spec: SetupDSLSpec) -> Dict[str, Any]:
     return d
 
 
+_TOP_KEY_SYNONYMS: Dict[str, str] = {
+    "setup_name": "name",
+    "strategy_name": "name",
+    "title": "name",
+    "trade_mode": "mode",
+    "style": "mode",
+    "timeframe": "signal_tf",
+    "tf": "signal_tf",
+    "description": "rationale",
+    "hypothesis": "rationale",
+    "entry_rule": "entry_trigger",
+    "sl_rule": "sl_profile",
+    "tp_rule": "tp_profile",
+}
+
+_TOP_KEY_HARMLESS_DROP: FrozenSet[str] = frozenset(
+    {
+        "setup_id",
+        "strategy_id",
+        "id",
+        "version",
+        "execution_tf",
+        "trigger_tf",
+        "comment",
+        "notes",
+        "direction",
+        "direction_mode",
+        "tags",
+        "author",
+        "created_at",
+    }
+)
+
+
+def get_allowed_top_level_dsl_keys() -> Tuple[str, ...]:
+    return tuple(sorted(_block_fields(SetupDSLSpec)))
+
+
 def normalize_dsl_setup(raw: Any, *, legacy: bool = False) -> DSLNormalizationResult:
     """Validate + normalize a raw DSL object.
 
@@ -568,12 +606,29 @@ def normalize_dsl_setup(raw: Any, *, legacy: bool = False) -> DSLNormalizationRe
         if bad_key in raw and raw[bad_key]:
             return DSLNormalizationResult(ok=False, error=f"DSL_NO_FREE_CODE: Forbidden field '{bad_key}' rejected.")
 
-    top_unknown = sorted(k for k in raw if k not in _block_fields(SetupDSLSpec) and k not in _FREE_CODE_KEYS)
+    warnings: List[str] = []
+    work: Dict[str, Any] = {}
+    allowed_top = _block_fields(SetupDSLSpec)
+    for k, v in raw.items():
+        if k in _FREE_CODE_KEYS:
+            continue
+        if k in allowed_top:
+            work[k] = v
+        elif k in _TOP_KEY_SYNONYMS:
+            mapped = _TOP_KEY_SYNONYMS[k]
+            if mapped not in work and mapped not in raw:
+                work[mapped] = v
+                warnings.append(f"KEY_MAPPED: '{k}' -> '{mapped}'")
+            else:
+                warnings.append(f"KEY_DROPPED_DUP: '{k}' (target '{mapped}' already set)")
+        elif k in _TOP_KEY_HARMLESS_DROP:
+            warnings.append(f"KEY_DROPPED_META: '{k}'")
+        else:
+            work[k] = v
+
+    top_unknown = sorted(k for k in work if k not in allowed_top)
     if top_unknown:
         return DSLNormalizationResult(ok=False, error=f"DSL_UNKNOWN_KEY: '{top_unknown[0]}' is not a DSL field.")
-
-    warnings: List[str] = []
-    work: Dict[str, Any] = {k: v for k, v in raw.items() if k not in _FREE_CODE_KEYS}
 
     # 0. Holding-mode synonyms: the LLM often writes "DAY_TRADE" / "INTRADAY" / "BREAKOUT" etc. for `mode`.
     #    Map deterministically onto the two execution modes (magic 1001 / 2001) instead of rejecting the setup.
