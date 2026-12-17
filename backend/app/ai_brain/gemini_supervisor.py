@@ -636,7 +636,7 @@ class GeminiSupervisor:
             direction="NONE",
             trade_style="NONE",
             confidence_score=0,
-            market_regime="UNCERTAIN",
+            market_regime="HIGH_VOLATILITY_CHOP",
             risk_assessment="SAFE_WAIT_ON_LLM_FAILURE",
             entry_price=None,
             stop_loss=None,

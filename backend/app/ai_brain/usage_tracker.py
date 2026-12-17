@@ -256,8 +256,8 @@ def get_daily_llm_usage(
             "decision_model": decision_model_cfg,
             "estimated_cost_usd": round(total_cost, 6),
             "by_model": by_model,
-            "llm_fast_model": screen_model_cfg,
-            "llm_reasoning_model": decision_model_cfg,
+            "llm_fast_model": settings.LLM_FAST_MODEL,
+            "llm_reasoning_model": settings.LLM_REASONING_MODEL,
         }
     finally:
         if close_db:
