@@ -368,12 +368,15 @@ class M1TriggerWatcher:
                 df_m15 = sym_dfs.get("M15")
                 if df_m15 is None:
                     df_m15 = await market_packet_compiler.fetch_timeframe_bars(sym, "M15", count=120)
-                df_h1 = sym_dfs.get("H1")
-                if df_h1 is None:
-                    df_h1 = await market_packet_compiler.fetch_timeframe_bars(sym, "H1", count=120)
-                df_h4 = sym_dfs.get("H4")
-                if df_h4 is None:
-                    df_h4 = await market_packet_compiler.fetch_timeframe_bars(sym, "H4", count=80)
+                df_h1 = None
+                df_h4 = None
+                if (plan.mode or "SCALP").upper() == "SWING":
+                    df_h1 = sym_dfs.get("H1")
+                    if df_h1 is None:
+                        df_h1 = await market_packet_compiler.fetch_timeframe_bars(sym, "H1", count=120)
+                    df_h4 = sym_dfs.get("H4")
+                    if df_h4 is None:
+                        df_h4 = await market_packet_compiler.fetch_timeframe_bars(sym, "H4", count=80)
                 df_d1 = sym_dfs.get("D1")
                 if df_d1 is None:
                     df_d1 = await market_packet_compiler.fetch_timeframe_bars(sym, "D1", count=30)
