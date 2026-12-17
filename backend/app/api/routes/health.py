@@ -52,6 +52,7 @@ async def get_health(request: Request, db: Session = Depends(get_db)):
         }
 
     from backend.app.ai_brain.scheduler import scheduler
+    from backend.app.core.logging_config import get_error_count_last_1h
     from backend.app.core.startup_validator import validate_startup_auto_readiness
 
     startup_check = validate_startup_auto_readiness(db, enforce_downgrade=False) if db_ok else {"auto_ready": False, "warnings": ["DB disconnected"]}
@@ -60,6 +61,7 @@ async def get_health(request: Request, db: Session = Depends(get_db)):
         "status": status_val,
         "current_time_utc": now.isoformat(),
         "current_time_ist": to_ist_str(now),
+        "errors_last_1h": get_error_count_last_1h(),
         "gemini_calls": scheduler.get_gemini_call_counters(),
         "startup_validation": startup_check,
         "components": {

@@ -37,14 +37,10 @@ from backend.app.api.routes import (
 )
 from backend.app.api import websocket
 
-# Setup logger
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-)
-# Prevent httpx/httpcore from logging request URLs containing Telegram bot tokens
-logging.getLogger("httpx").setLevel(logging.WARNING)
-logging.getLogger("httpcore").setLevel(logging.WARNING)
+from backend.app.core.logging_config import configure_logging
+
+# Setup logger (console + rotating backend/logs/app.log 10MB x 5 + 1h error counter)
+configure_logging()
 logger = logging.getLogger("XMTradingPortal")
 
 
