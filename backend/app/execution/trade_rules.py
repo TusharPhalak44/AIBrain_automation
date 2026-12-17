@@ -312,6 +312,12 @@ def compute_targets(
     elif tp_mode == "ATR_MULT":
         tp1 = entry_price + sign * (c.tp1_atr_mult * m15_atr)
         tp2 = entry_price + sign * (c.tp2_atr_mult * m15_atr)
+    elif tp_mode == "STRATEGY":
+        meta = getattr(signal, "metadata", None) or {}
+        if float(meta.get("tp1") or 0.0) > 0.0:
+            tp1 = float(meta["tp1"])
+        if float(meta.get("tp2") or 0.0) > 0.0:
+            tp2 = float(meta["tp2"])
     elif tp_mode == "FIXED_R":
         tp1 = entry_price + sign * (c.tp1_r * sl_dist)
         tp2 = entry_price + sign * (c.tp2_r * sl_dist)

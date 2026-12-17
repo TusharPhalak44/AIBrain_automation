@@ -147,3 +147,60 @@ def test_pattern_miner_sessions_match_canonical_infer_session_tag():
         for h in range(24)
     }
     assert canonical.issubset(set(CATEGORICAL_FEATURES["session"]))
+
+
+def test_factory_honors_strategy_sl_and_tp_parity():
+    """With sl_mode=FIXED_R_FROM_INVALIDATION (buffer=0) and tp_mode=STRATEGY, worker honors exact SL/TP1/TP2."""
+    from backend.app.execution.strategy_protocol import Signal
+    from backend.app.strategy_factory.worker import evaluate_combination_window
+
+    df = _make_45d_ohlcv()
+
+    class _OneShotStrategy:
+        id = "oneshot_parity"
+        params_schema = {}
+        min_bars = 65
+        fired = False
+
+        def signal(self, features, bars, params=None):
+            if self.fired:
+                return None
+            self.fired = True
+            d = next(iter(bars.values()))
+            c = float(d["close"].iloc[-1])
+            return Signal(
+                direction="BUY",
+                entry_type="MARKET",
+                entry_price=c,
+                invalidation_price=round(c - 10.0, 2),
+                reason="parity_test",
+                archetype="PACK",
+                mode="SWING",
+                strategy_id=self.id,
+                metadata={"tp1": round(c + 15.0, 2), "tp2": round(c + 30.0, 2)},
+            )
+
+    spec = CombinationSpec(
+        strategy_id="oneshot_parity",
+        strategy_params={},
+        symbol="GOLD#",
+        signal_tf="H1",
+        trigger_tf="H1",
+        htf_filter="NONE",
+        session_window="ALL",
+        sl_rule={"sl_mode": "FIXED_R_FROM_INVALIDATION", "sl_buffer_atr": 0.0},
+        tp_rule={"tp_mode": "STRATEGY", "tp1_r": 1.5, "tp2_r": 3.0, "partial_pct_at_tp1": 0},
+        exit_profile={"trail_mode": "NONE", "be_trigger_r": 99.0, "partial_pct_at_tp1": 0, "weekend_triple_swap_exit": False},
+    )
+    res = evaluate_combination_window(
+        combo_dict=spec.to_canonical_dict(),
+        df=df,
+        htf_dfs={},
+        custom_strategy=_OneShotStrategy(),
+        slippage_mult=0.0,
+    )
+    assert len(res["trades"]) == 1
+    tr = res["trades"][0]
+    assert abs((tr["entry_price"] - tr["sl"]) - 10.0) < 0.05
+    assert abs((tr["tp1"] - tr["entry_price"]) - 15.0) < 0.05
+    assert abs((tr["tp2"] - tr["entry_price"]) - 30.0) < 0.05
