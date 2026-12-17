@@ -222,7 +222,11 @@ class LiveIntervalScheduler:
         global_interval = st.global_scan_interval_sec if st else 300
         now = now_utc()
 
-        pairs = db.query(TradingPairBot).filter_by(enabled=True).all()
+        pairs = [
+            p
+            for p in db.query(TradingPairBot).filter_by(enabled=True).all()
+            if (p.scalp_enabled or p.swing_enabled)
+        ]
         active_symbols = set()
 
         for p in pairs:
@@ -1187,6 +1191,13 @@ class LiveIntervalScheduler:
 
             if not pair:
                 logger.warning(f"Scan aborted: Pair '{symbol}' not found in database.")
+                return None
+
+            if not pair.enabled or (not pair.scalp_enabled and not pair.swing_enabled):
+                logger.info(
+                    f"Scan skipped: Pair '{symbol}' disabled "
+                    f"(enabled={pair.enabled}, scalp={pair.scalp_enabled}, swing={pair.swing_enabled})."
+                )
                 return None
 
             check_mode = "SCALP" if pair.scalp_enabled else "SWING"
@@ -2520,6 +2531,12 @@ class LiveIntervalScheduler:
             ).first()
             if not pair:
                 return {"dispatched": False, "status": "PAIR_NOT_FOUND", "reason": f"Pair {symbol} not found."}
+            if not pair.enabled or (mode == "SCALP" and not pair.scalp_enabled) or (mode == "SWING" and not pair.swing_enabled):
+                return {
+                    "dispatched": False,
+                    "status": "PAIR_DISABLED",
+                    "reason": f"Pair {symbol} disabled for {mode} (enabled={pair.enabled}, scalp={pair.scalp_enabled}, swing={pair.swing_enabled}).",
+                }
 
             # Resolve target metadata from explicit target_meta or plan.candidates_json (eliminates hardcoded drift)
             plan_meta: Dict[str, Any] = {}

@@ -778,5 +778,77 @@ def test_probation_pack_adapter_and_lifecycle_hydration(db_session):
     assert lc is not None and lc.status == "PROBATION"
 
 
+def test_disabled_pair_blocked_in_scanner_dispatch_and_watcher(db_session):
+    import asyncio
+    from datetime import datetime, timedelta, timezone
+    from decimal import Decimal
+    from backend.app.ai_brain.m1_trigger_watcher import M1TriggerWatcher
+    from backend.app.ai_brain.scheduler import scheduler
+    from backend.app.db.models import AppSettings, TradePlan, TradingPairBot
+
+    st = db_session.query(AppSettings).filter_by(id=1).first()
+    if st:
+        st.execution_mode = "AUTO"
+        st.active_account_type = "DEMO"
+        db_session.commit()
+
+    pb = db_session.query(TradingPairBot).filter_by(symbol="SOLUSD#").first()
+    if not pb:
+        pb = TradingPairBot(symbol="SOLUSD#", asset_class="CRYPTO", enabled=False, scalp_enabled=False, swing_enabled=False, digits=2)
+        db_session.add(pb)
+    else:
+        pb.enabled = False
+        pb.scalp_enabled = False
+        pb.swing_enabled = False
+    db_session.commit()
+
+    # 1. Scanner skips disabled pair (returns None, 0 LLM calls)
+    res_scan = asyncio.run(scheduler.execute_pair_scan("SOLUSD#", db=db_session))
+    assert res_scan is None
+
+    # 2. Dispatch rejects disabled pair
+    now = datetime.now(timezone.utc)
+    plan = TradePlan(
+        account_type="DEMO",
+        symbol="SOLUSD#",
+        mode="SWING",
+        direction="BUY",
+        status="ARMED",
+        zone_low=Decimal("55.0"),
+        zone_high=Decimal("56.0"),
+        invalidation_price=Decimal("54.0"),
+        required_trigger_type="M1_ANY",
+        htf_bias_consensus="BULLISH",
+        expires_at_utc=now + timedelta(hours=2),
+    )
+    db_session.add(plan)
+    db_session.commit()
+    db_session.refresh(plan)
+
+    res_disp = asyncio.run(
+        scheduler.validate_and_dispatch_plan(
+            plan=plan,
+            entry_price=55.5,
+            sl=54.0,
+            tp1=58.0,
+            tp2=60.0,
+            spread_points=10,
+            m15_atr_14=1.0,
+            htf_bias_consensus="BULLISH",
+            db=db_session,
+            idempotency_key="test_sol_disabled_1",
+        )
+    )
+    assert res_disp["dispatched"] is False and res_disp["status"] == "PAIR_DISABLED"
+
+    # 3. M1TriggerWatcher cancels armed plan for disabled pair
+    watcher = M1TriggerWatcher()
+    outcomes = asyncio.run(watcher.check_armed_plans(db=db_session))
+    db_session.refresh(plan)
+    assert plan.status == "CANCELLED"
+    assert any(o["plan_id"] == plan.id and o["status"] == "CANCELLED" for o in outcomes)
+
+
+
 
 

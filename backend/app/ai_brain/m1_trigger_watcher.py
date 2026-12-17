@@ -273,6 +273,12 @@ class M1TriggerWatcher:
             pair = db.query(TradingPairBot).filter(
                 (TradingPairBot.symbol == sym) | (TradingPairBot.symbol == f"{sym}#")
             ).first()
+            if pair is not None and (not pair.enabled or (not pair.scalp_enabled and not pair.swing_enabled)):
+                plan.status = "CANCELLED"
+                plan.invalidation_reason = f"Pair {sym} disabled (enabled={pair.enabled}, scalp={pair.scalp_enabled}, swing={pair.swing_enabled})."
+                db.commit()
+                outcomes.append({"plan_id": plan.id, "symbol": sym, "status": "CANCELLED", "reason": plan.invalidation_reason})
+                continue
             max_sp = pair.max_spread_points if pair else 80
 
             sym_dfs = (custom_dfs_by_symbol or {}).get(sym) or {}
