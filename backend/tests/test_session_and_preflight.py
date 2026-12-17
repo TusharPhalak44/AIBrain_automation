@@ -634,13 +634,24 @@ def test_wait_radar_plan_rechecks_dealing_range_spread_and_rr_at_trigger(db_sess
     from datetime import datetime, timedelta, timezone
     from decimal import Decimal
     from backend.app.ai_brain.scheduler import scheduler
-    from backend.app.db.models import AppSettings, TradePlan, TradingPairBot
+    from backend.app.db.models import AppSettings, MT5AccountProfile, TradeLedger, TradePlan, TradingPairBot
 
     st = db_session.query(AppSettings).filter_by(id=1).first()
     if st:
         st.execution_mode = "AUTO"
         st.active_account_type = "DEMO"
         db_session.commit()
+    prof = db_session.query(MT5AccountProfile).filter_by(account_type="DEMO").first()
+    if not prof:
+        prof = MT5AccountProfile(account_type="DEMO", server_name="XMGlobal-MT5 10", login_id=1, last_equity=Decimal("5000.00"))
+        db_session.add(prof)
+    else:
+        prof.last_equity = Decimal("5000.00")
+    db_session.query(TradeLedger).filter(
+        TradeLedger.symbol.in_(["GOLD#", "GOLD"]),
+        TradeLedger.status.in_(["OPEN", "PARTIAL_TP1", "PENDING", "PLANNED"]),
+    ).delete(synchronize_session=False)
+    db_session.commit()
     if not db_session.query(TradingPairBot).filter_by(symbol="GOLD#").first():
         db_session.add(TradingPairBot(symbol="GOLD#", asset_class="COMMODITIES", enabled=True, digits=2, max_spread_points=50))
         db_session.commit()

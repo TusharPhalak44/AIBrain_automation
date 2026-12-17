@@ -1537,10 +1537,13 @@ class LiveIntervalScheduler:
                         or up_d.get("invalidation_level")
                         or (float(report.stop_loss) if report.stop_loss else None)
                     )
-                    if _has_directional_radar and not raw_out.get("direction"):
+                    _raw_dir_u = str(raw_out.get("direction") or "").upper()
+                    if _has_directional_radar and _raw_dir_u not in ("BUY", "SELL"):
                         p_dir = "BUY" if _watch_bias_arm == "BULLISH_WATCH" else "SELL"
+                    elif _raw_dir_u in ("BUY", "SELL"):
+                        p_dir = _raw_dir_u
                     else:
-                        p_dir = (raw_out.get("direction") or ("BUY" if (p_inval and z_low and float(p_inval) < float(z_low)) else "SELL")).upper()
+                        p_dir = "BUY" if (p_inval and z_low and float(p_inval) < float(z_low)) else "SELL"
                     _geom_ok = bool(
                         z_low and z_high and p_inval and p_dir in ("BUY", "SELL")
                         and (
@@ -2556,23 +2559,6 @@ class LiveIntervalScheduler:
             digits = int(pair.digits or 2)
             spread_price = spread_points * get_point_size(symbol, digits=digits)
 
-            # Re-check Dealing Range hard guardrail at trigger time (no bypass for WAIT+radar plans)
-            _dr_pct_trig = float(plan_meta.get("dealing_range_pct", 50.0) or 50.0)
-            _arch_trig = str(plan.setup_archetype or "NONE").upper()
-            if _arch_trig != "RANGE_EXTREME_FADE":
-                if direction == "BUY" and _dr_pct_trig > 85.0:
-                    return {
-                        "dispatched": False,
-                        "status": "BLOCKED_DEALING_RANGE",
-                        "reason": f"Dealing range {_dr_pct_trig:.1f}% (>85% extreme premium) blocks BUY at trigger time.",
-                    }
-                if direction == "SELL" and _dr_pct_trig < 15.0:
-                    return {
-                        "dispatched": False,
-                        "status": "BLOCKED_DEALING_RANGE",
-                        "reason": f"Dealing range {_dr_pct_trig:.1f}% (<15% extreme discount) blocks SELL at trigger time.",
-                    }
-
             cand = TradeCandidate(
                 symbol=symbol,
                 mode=mode,
@@ -2643,6 +2629,23 @@ class LiveIntervalScheduler:
                     "reason": gate_res.primary_reason or f"Rejected by {gate_res.gate_name}",
                     "gate_result": gate_res.to_summary_dict(),
                 }
+
+            # Re-check Dealing Range hard guardrail at trigger time (no bypass for WAIT+radar plans)
+            _dr_pct_trig = float(plan_meta.get("dealing_range_pct", 50.0) or 50.0)
+            _arch_trig = str(plan.setup_archetype or "NONE").upper()
+            if _arch_trig != "RANGE_EXTREME_FADE":
+                if direction == "BUY" and _dr_pct_trig > 85.0:
+                    return {
+                        "dispatched": False,
+                        "status": "BLOCKED_DEALING_RANGE",
+                        "reason": f"Dealing range {_dr_pct_trig:.1f}% (>85% extreme premium) blocks BUY at trigger time.",
+                    }
+                if direction == "SELL" and _dr_pct_trig < 15.0:
+                    return {
+                        "dispatched": False,
+                        "status": "BLOCKED_DEALING_RANGE",
+                        "reason": f"Dealing range {_dr_pct_trig:.1f}% (<15% extreme discount) blocks SELL at trigger time.",
+                    }
 
             # Phase 3.6: live_edge_gate check before LIVE AUTO dispatch
             if exec_mode == "AUTO" and active_account.upper() == "LIVE":
