@@ -611,7 +611,7 @@ def preflight_1m_signal_check(
     htf_dfs: Optional[Dict[str, pd.DataFrame]] = None,
     *,
     custom_strategy: Optional[Any] = None,
-    sample_days: int = 30,
+    sample_days: int = 90,
 ) -> Tuple[bool, Optional[str]]:
     """Fast 1-month sample check before full 3y factory backtest.
 
@@ -693,6 +693,17 @@ def preflight_1m_signal_check(
     vmin = float(regime_cfg.get("vol_pct_min", 0.0))
     vmax = float(regime_cfg.get("vol_pct_max", 100.0))
 
+    entry_cfg = EntryRuleConfig(
+        **{k: v for k, v in (combo_dict.get("entry_rule") or {}).items() if k in EntryRuleConfig.__dataclass_fields__}
+    )
+    sl_cfg = SLRuleConfig(
+        **{k: v for k, v in (combo_dict.get("sl_rule") or {}).items() if k in SLRuleConfig.__dataclass_fields__}
+    )
+    tp_cfg = TPRuleConfig(
+        **{k: v for k, v in (combo_dict.get("tp_rule") or {}).items() if k in TPRuleConfig.__dataclass_fields__}
+    )
+    plan_reject_reason: Optional[str] = None
+
     for i in range(25, n_bars - 1):
         bdt = bar_dts[i]
         if bdt < eval_dt:
@@ -739,6 +750,18 @@ def preflight_1m_signal_check(
             if sig.direction.upper() == "SELL" and htf_bias == "BULLISH":
                 continue
         n_htf += 1
+        if plan_reject_reason is None:
+            pl = build_parameterised_trade_plan(
+                signal=sig,
+                bars_by_tf={signal_tf: closed_window},
+                features=feats,
+                symbol=symbol,
+                entry_cfg=entry_cfg,
+                sl_cfg=sl_cfg,
+                tp_cfg=tp_cfg,
+            )
+            if not pl.get("valid"):
+                plan_reject_reason = str(pl.get("reason") or "invalid trade plan")[:90]
 
     if n_sess == 0:
         reason = f"NO_SIGNALS: session={session_window} matched 0/{n_eval} bars in {sample_days}d"
@@ -748,7 +771,9 @@ def preflight_1m_signal_check(
         reason = f"NO_SIGNALS: trigger+DSL filters fired 0/{n_regime} bars in {sample_days}d; relax thresholds"
     elif n_htf == 0:
         reason = f"NO_SIGNALS: htf_filter={htf_filter} blocked all {n_sig} signals in {sample_days}d"
+    elif plan_reject_reason:
+        reason = f"NO_SIGNALS: {n_htf} signals in {sample_days}d rejected ({plan_reject_reason})"
     else:
-        reason = f"NO_SIGNALS: {n_htf} signals in {sample_days}d rejected by SL/TP geometry or limit fill"
+        reason = f"NO_SIGNALS: {n_htf} signals in {sample_days}d had no valid fill"
     return False, reason
 

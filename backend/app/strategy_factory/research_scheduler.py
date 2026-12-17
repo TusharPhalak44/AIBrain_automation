@@ -1041,7 +1041,7 @@ def execute_proposal_in_factory(
             _dev_df,
             _dev_htf,
             custom_strategy=custom_strategies.get(spec.strategy_id),
-            sample_days=30,
+            sample_days=90,
         )
     except Exception as _pf_exc:
         logger.debug(f"preflight_1m_signal_check skipped: {_pf_exc}")
