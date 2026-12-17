@@ -284,14 +284,11 @@ class RiskEngine:
         eff_tp2 = tp2 if tp2 > 0 else tp1
         net_tp2_dist = max(0.0, abs(eff_tp2 - entry) - current_spread_price)
         rr_tp2 = net_tp2_dist / sl_dist
-        min_tp2_rr = get_min_tp2_rr(mode_u)
-        if tp2 > 0 and rr_tp2 < (min_tp2_rr - 1e-4):
-            return False, f"Net TP2 R:R ratio {rr_tp2:.2f} < minimum required {min_tp2_rr:.2f} for {mode}"
-
         blended_rr = (0.70 * rr_tp1) + (0.30 * rr_tp2)
         min_blended_rr = get_min_blended_rr(mode_u)
         if blended_rr < (min_blended_rr - 1e-4):
             return False, f"Blended Expectancy R:R {blended_rr:.2f} < minimum required {min_blended_rr:.2f} for {mode}"
+        # TP2 alone does not block when TP1 >= floor and blended R:R >= floor.
 
         return True, "OK"
 

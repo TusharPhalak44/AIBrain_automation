@@ -341,8 +341,8 @@ GATE 5: ASYMMETRIC GEOMETRY, STOP INVALIDATION & TRADE MANAGEMENT
    - SELL Stop Loss = Highest wick of the liquidity sweep / Order Block PLUS volatility buffer (`0.20x {execution_tf} ATR` + current spread).
    - Never place stops at arbitrary fixed pip counts or directly on round psychological numbers (`00` / `50` levels).
 2. Minimum Net R:R Thresholds (After Spread Deduction — synced with risk_engine):
-   - `SCALP`: TP1 (70% bank) >= {min_tp1_rr_scalp:.2f}R, TP2 (30% runner) >= {min_tp2_rr_scalp:.2f}R, Blended (0.70*TP1 + 0.30*TP2) >= {min_blended_rr_scalp:.2f}R.
-   - `SWING`: TP1 (70% bank) >= {min_tp1_rr_swing:.2f}R, TP2 (30% runner) >= {min_tp2_rr_swing:.2f}R, Blended (0.70*TP1 + 0.30*TP2) >= {min_blended_rr_swing:.2f}R.
+   - `SCALP`: TP1 (70% bank) >= {min_tp1_rr_scalp:.2f}R, Blended (0.70*TP1 + 0.30*TP2) >= {min_blended_rr_scalp:.2f}R (target TP2 >= {min_tp2_rr_scalp:.2f}R; TP2 alone does not block if blended passes).
+   - `SWING`: TP1 (70% bank) >= {min_tp1_rr_swing:.2f}R, Blended (0.70*TP1 + 0.30*TP2) >= {min_blended_rr_swing:.2f}R (target TP2 >= {min_tp2_rr_swing:.2f}R; TP2 alone does not block if blended passes).
    - If opposing HTF resistance/support blocks price before reaching minimum R:R, reject (`WAIT`).
 3. Constrained Choice Architecture (ZERO INVENTED PRICES — M15 SWING TARGETS ONLY):
    - Pre-computed M15 Structural Candidates: `candidate_sl={candidate_sl}`, `candidate_tp1_m15={candidate_tp1_nearest_h1}`, `candidate_tp2_m15={candidate_tp2_nearest_h4}` (ADR-14 used: {adr_used_pct}%, M15 Dealing Range: {dealing_range_pct}%).
