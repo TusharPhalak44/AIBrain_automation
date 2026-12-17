@@ -649,7 +649,6 @@ def test_wait_radar_plan_rechecks_dealing_range_spread_and_rr_at_trigger(db_sess
         prof.last_equity = Decimal("5000.00")
     db_session.query(TradeLedger).filter(
         TradeLedger.symbol.in_(["GOLD#", "GOLD"]),
-        TradeLedger.status.in_(["OPEN", "PARTIAL_TP1", "PENDING", "PLANNED"]),
     ).delete(synchronize_session=False)
     db_session.commit()
     if not db_session.query(TradingPairBot).filter_by(symbol="GOLD#").first():
