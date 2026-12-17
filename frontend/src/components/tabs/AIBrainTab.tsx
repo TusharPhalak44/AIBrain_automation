@@ -121,6 +121,7 @@ export const AIBrainTab: React.FC<AIBrainTabProps> = ({
   // Institutional Prompt Preview Modal / Inspector
   const [promptModalOpen, setPromptModalOpen] = useState(false);
   const [promptPreviewText, setPromptPreviewText] = useState<string>("");
+  const [promptDailyTokens, setPromptDailyTokens] = useState<Record<string, any>>({});
   const [promptLoading, setPromptLoading] = useState(false);
   const [copiedPrompt, setCopiedPrompt] = useState(false);
 
@@ -247,6 +248,7 @@ export const AIBrainTab: React.FC<AIBrainTabProps> = ({
       setPromptPreviewText(
         res?.rendered_prompt || res?.prompt_template || res?.system_prompt || "No prompt preview available."
       );
+      setPromptDailyTokens(res?.daily_tokens_by_model || {});
     } catch (e: any) {
       setPromptPreviewText("Failed to load prompt preview: " + (e.message || String(e)));
     } finally {
@@ -763,6 +765,24 @@ export const AIBrainTab: React.FC<AIBrainTabProps> = ({
 
             {/* Modal Content */}
             <div className="p-4 overflow-y-auto flex-1 font-mono text-xs bg-[#080c14] space-y-3">
+              {Object.keys(promptDailyTokens).length > 0 && (
+                <div className="p-3 rounded-xl bg-slate-900/80 border border-slate-800/80">
+                  <div className="text-[10px] uppercase text-slate-400 font-bold mb-2">
+                    Today&apos;s Token Usage by Model (UTC)
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {Object.entries(promptDailyTokens).map(([m, info]: [string, any]) => (
+                      <div
+                        key={m}
+                        className="px-2.5 py-1 rounded-lg bg-slate-950 border border-slate-800 text-[11px] text-slate-200"
+                      >
+                        <span className="text-indigo-400 font-bold">{m}</span>:{" "}
+                        {Number(info?.total_tokens || 0).toLocaleString()} tok ({info?.calls || 0} calls)
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
               {promptLoading ? (
                 <div className="py-20 text-center text-slate-500">Loading prompt schema...</div>
               ) : (

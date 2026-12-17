@@ -24,6 +24,7 @@ import { api } from "../../services/api";
 import { useToast } from "../Toast";
 import { fmtUsd, fmtPct } from "../../utils/format";
 import { HardeningMetricsPanel } from "./HardeningMetricsPanel";
+import { AIModelsCard } from "./AIModelsCard";
 
 interface RiskPairSettingsTabProps {
   onOpenAdvancedSettings?: () => void;
@@ -577,6 +578,9 @@ export const RiskPairSettingsTab: React.FC<RiskPairSettingsTabProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Two-Tier AI Models Configuration (Screen + Decision + Token Budgets) */}
+      <AIModelsCard />
 
       {/* Phase 7 Operational Hardening Metrics, Divergence Monitor & Verified Backups */}
       <HardeningMetricsPanel accountType={appSettings?.active_account_type} />

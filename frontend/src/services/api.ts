@@ -135,10 +135,10 @@ export const api = {
         method: "POST",
         body: JSON.stringify(payload),
       }),
-    testGemini: (apiKey?: string, model?: string) =>
+    testGemini: (apiKey?: string, model?: string, role?: "screen" | "decision") =>
       request<any>("/api/settings/test-gemini", {
         method: "POST",
-        body: JSON.stringify({ api_key: apiKey, model }),
+        body: JSON.stringify({ api_key: apiKey, model, role }),
       }),
     getGeminiModels: () => request<any>("/api/settings/gemini-models"),
   },
