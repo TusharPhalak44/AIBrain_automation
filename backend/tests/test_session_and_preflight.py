@@ -651,9 +651,14 @@ def test_wait_radar_plan_rechecks_dealing_range_spread_and_rr_at_trigger(db_sess
         TradeLedger.symbol.in_(["GOLD#", "GOLD"]),
     ).delete(synchronize_session=False)
     db_session.commit()
-    if not db_session.query(TradingPairBot).filter_by(symbol="GOLD#").first():
-        db_session.add(TradingPairBot(symbol="GOLD#", asset_class="COMMODITIES", enabled=True, digits=2, max_spread_points=50))
-        db_session.commit()
+    pb_gold = db_session.query(TradingPairBot).filter_by(symbol="GOLD#").first()
+    if not pb_gold:
+        db_session.add(TradingPairBot(symbol="GOLD#", asset_class="COMMODITIES", enabled=True, scalp_enabled=True, swing_enabled=True, digits=2, max_spread_points=50))
+    else:
+        pb_gold.enabled = True
+        pb_gold.scalp_enabled = True
+        pb_gold.swing_enabled = True
+    db_session.commit()
 
     now = datetime.now(timezone.utc)
     plan = TradePlan(
