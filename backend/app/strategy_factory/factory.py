@@ -381,6 +381,35 @@ class StrategyFactory:
                 f"Factory safety violation: attempted to set lifecycle status '{st_up}'. "
                 f"Maximum factory status is '{FACTORY_MAX_STATUS}'."
             )
+        # A later failed retest must not knock a DEMO probation wallet strategy out of live evaluation.
+        if st_up in ("REJECTED", "INSUFFICIENT_DATA"):
+            try:
+                from backend.app.db.models import StrategyWallet
+                from backend.app.strategy_factory.promotion_manager import get_combination_status
+
+                wallet_probation = (
+                    db.query(StrategyWallet)
+                    .filter(
+                        StrategyWallet.combination_id == combination_id,
+                        StrategyWallet.status == "PROBATION",
+                    )
+                    .first()
+                )
+                if wallet_probation is not None or get_combination_status(db, combination_id) == "PROBATION":
+                    logger.info(
+                        f"Preserving PROBATION lifecycle for combination #{combination_id}; "
+                        f"factory retest recorded {st_up} without demotion."
+                    )
+                    latest = (
+                        db.query(CombinationLifecycle)
+                        .filter(CombinationLifecycle.combination_id == combination_id)
+                        .order_by(CombinationLifecycle.id.desc())
+                        .first()
+                    )
+                    if latest is not None:
+                        return latest
+            except Exception as preserve_err:
+                logger.debug(f"Probation preserve check skipped: {preserve_err}")
         row = CombinationLifecycle(
             combination_id=combination_id,
             status=st_up,

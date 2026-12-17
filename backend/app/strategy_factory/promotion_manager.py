@@ -1177,6 +1177,12 @@ class PromotionManager:
         if not all_combos:
             return []
 
+        try:
+            from backend.app.strategy_factory.strategy_wallet import sync_probation_wallet_lifecycles
+            sync_probation_wallet_lifecycles(db, symbol=sym_u)
+        except Exception as sync_err:
+            logger.debug(f"Probation wallet lifecycle sync note for {sym_u}: {sync_err}")
+
         active_stages = {"SHADOW"} | set(ORDER_DISPATCH_STAGES)
         outcomes: List[Dict[str, Any]] = []
 

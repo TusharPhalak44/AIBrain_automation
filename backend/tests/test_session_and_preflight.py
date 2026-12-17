@@ -854,6 +854,48 @@ def test_disabled_pair_blocked_in_scanner_dispatch_and_watcher(db_session):
     assert any(o["plan_id"] == plan.id and o["status"] == "CANCELLED" for o in outcomes)
 
 
+def test_probation_wallet_restores_latest_lifecycle_row(db_session):
+    """A later REJECTED lifecycle must not hide a PROBATION wallet strategy from live evaluation."""
+    from backend.app.db.models import Combination, CombinationLifecycle, StrategyWallet
+    from backend.app.strategy_factory.promotion_manager import get_combination_status
+    from backend.app.strategy_factory.strategy_wallet import sync_probation_wallet_lifecycles
+
+    combo = Combination(
+        combo_hash="prob_latest_hash",
+        strategy_id="crypto_volatility_squeeze_v1",
+        params_json="{}",
+        symbol="GOLD#",
+        signal_tf="H1",
+        trigger_tf="H1",
+        entry_rule_json="{}",
+        sl_rule_json="{}",
+        tp_rule_json="{}",
+        exit_profile_json="{}",
+    )
+    db_session.add(combo)
+    db_session.commit()
+    db_session.refresh(combo)
+    db_session.add(CombinationLifecycle(combination_id=combo.id, status="PROBATION", reason="wallet"))
+    db_session.add(CombinationLifecycle(combination_id=combo.id, status="REJECTED", reason="retest"))
+    db_session.add(
+        StrategyWallet(
+            combination_id=combo.id,
+            symbol="GOLD#",
+            timeframe="H1",
+            strategy_id="crypto_volatility_squeeze_v1",
+            dsl_hash="prob_latest_hash",
+            name="probation_latest",
+            spec_json="{}",
+            status="PROBATION",
+            demo_enabled=True,
+        )
+    )
+    db_session.commit()
+    assert get_combination_status(db_session, combo.id) == "REJECTED"
+    sync_probation_wallet_lifecycles(db_session, symbol="GOLD#")
+    assert get_combination_status(db_session, combo.id) == "PROBATION"
+
+
 def test_strategy_pack_adapter_accepts_live_signal_signature():
     """PROBATION pack strategies must accept signal(features, bars, params) and honor evaluate()['signal']."""
     from backend.app.strategy_factory.promotion_manager import _hydrate_strategy_pack_adapter

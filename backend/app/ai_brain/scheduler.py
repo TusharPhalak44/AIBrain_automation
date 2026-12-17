@@ -1310,6 +1310,27 @@ class LiveIntervalScheduler:
                     self.pair_schedules[symbol]["last_decision"] = "SESSION_BLOCKED"
                     self.pair_schedules[symbol]["status"] = sess_compat.get("status_label", "PAUSED · TOXIC SESSION")
                 logger.info(f"Session Matrix skipped {symbol}: {sess_compat.get('reason')}")
+                # PROBATION/SHADOW still evaluate on each bar close even when Gemini is session-paused.
+                try:
+                    from backend.app.strategy_factory.promotion_manager import promotion_manager as _promo_mgr
+
+                    _radar_tfs: Dict[str, Any] = dict(custom_timeframe_dfs or {})
+                    for _tf_k in ("M15", "H1", "H4"):
+                        if _radar_tfs.get(_tf_k) is None:
+                            _radar_tfs[_tf_k] = await market_packet_compiler.fetch_timeframe_bars(symbol, _tf_k)
+                    async with self._get_symbol_lock(symbol):
+                        await _promo_mgr.evaluate_active_combinations_for_symbol(
+                            db=db,
+                            symbol=symbol,
+                            timeframe_dfs=_radar_tfs,
+                            spread_points=int(getattr(pair, "max_spread_points", 20) or 20),
+                            htf_bias_consensus="NEUTRAL",
+                            m15_atr_14=0.0,
+                            exec_mode=exec_mode,
+                            now_dt=now,
+                        )
+                except Exception as _combo_err:
+                    logger.warning(f"Session-paused factory evaluation error for {symbol}: {_combo_err}")
                 return None
 
             # 1. Strict 1-Position-Per-Symbol Lock (Zero Stacking, Zero Self-Hedging)

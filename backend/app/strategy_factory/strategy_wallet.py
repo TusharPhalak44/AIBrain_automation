@@ -127,19 +127,46 @@ def add_probation_strategy_to_wallet(
 
 
 def _ensure_probation_lifecycle(db: Session, combination_id: Optional[int]) -> None:
-    """Ensure PROBATION wallet strategies are active in CombinationLifecycle so PromotionManager evaluates them live."""
+    """Ensure the latest lifecycle row is PROBATION so the live evaluator includes this wallet strategy."""
     if not combination_id:
         return
     try:
         from backend.app.db.models import CombinationLifecycle
-        lc = db.query(CombinationLifecycle).filter(CombinationLifecycle.combination_id == combination_id).first()
-        if lc is None:
-            db.add(CombinationLifecycle(combination_id=combination_id, status="PROBATION"))
-        elif lc.status not in ("DEMO", "PROBATION"):
-            lc.status = "PROBATION"
+        from backend.app.strategy_factory.promotion_manager import get_latest_lifecycle
+
+        lc = get_latest_lifecycle(db, int(combination_id))
+        if lc is not None and str(lc.status or "").upper() in ("DEMO", "PROBATION"):
+            return
+        db.add(
+            CombinationLifecycle(
+                combination_id=int(combination_id),
+                status="PROBATION",
+                reason="Wallet PROBATION restored for live DEMO evaluation",
+            )
+        )
         db.commit()
     except Exception:
-        pass
+        db.rollback()
+
+
+def sync_probation_wallet_lifecycles(db: Session, symbol: Optional[str] = None) -> int:
+    """Re-assert latest PROBATION lifecycle for wallet rows that are still on DEMO probation."""
+    q = db.query(StrategyWallet).filter(StrategyWallet.status == "PROBATION", StrategyWallet.demo_enabled.is_(True))
+    if symbol:
+        base = str(symbol).rstrip("#").upper()
+        q = q.filter(StrategyWallet.symbol.in_([symbol, base, f"{base}#"]))
+    restored = 0
+    for row in q.all():
+        before = None
+        try:
+            from backend.app.strategy_factory.promotion_manager import get_combination_status
+            before = get_combination_status(db, int(row.combination_id)) if row.combination_id else None
+        except Exception:
+            before = None
+        _ensure_probation_lifecycle(db, row.combination_id)
+        if before not in ("PROBATION", "DEMO"):
+            restored += 1
+    return restored
 
 
 def add_passing_strategy_to_wallet(
