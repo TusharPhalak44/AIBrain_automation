@@ -161,6 +161,14 @@ def init_db(bind_engine=None) -> None:
                 ("consecutive_loss_pause_hours", "INT DEFAULT 4"),
                 ("ea_heartbeat_timeout_sec", "INT DEFAULT 120"),
                 ("live_small_risk_pct", "DECIMAL(5,2) DEFAULT 0.10"),
+                ("gemini_screen_model", "VARCHAR(64) DEFAULT 'gemini-3.5-flash'"),
+                ("gemini_screen_api_key_enc", "TEXT NULL"),
+                ("gemini_decision_model", "VARCHAR(64) DEFAULT 'gemini-3.8-flash'"),
+                ("gemini_decision_api_key_enc", "TEXT NULL"),
+                ("gemini_use_same_key", "BOOLEAN DEFAULT TRUE"),
+                ("radar_daily_token_budget", "INT DEFAULT 1500000"),
+                ("screen_daily_token_budget", "INT DEFAULT 500000"),
+                ("decision_daily_token_budget", "INT DEFAULT 1000000"),
             ]:
                 try:
                     conn.execute(text(f"ALTER TABLE app_settings ADD COLUMN {col} {col_type};"))

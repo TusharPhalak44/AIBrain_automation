@@ -22,7 +22,7 @@ class AppSettings(Base):
         String(16), default="MONITOR", nullable=False
     )  # AUTO, COPILOT, MONITOR, HALTED
 
-    # AI Configuration (Gemini)
+    # AI Configuration (Gemini — Two-Tier Screen + Decision)
     gemini_api_key_enc: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     gemini_live_model: Mapped[str] = mapped_column(
         String(64), default="gemini-3.8-flash", nullable=False
@@ -30,6 +30,18 @@ class AppSettings(Base):
     gemini_forensic_model: Mapped[str] = mapped_column(
         String(64), default="gemini-3.8-flash", nullable=False
     )
+    gemini_screen_model: Mapped[str] = mapped_column(
+        String(64), default="gemini-3.5-flash", nullable=False
+    )
+    gemini_screen_api_key_enc: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    gemini_decision_model: Mapped[str] = mapped_column(
+        String(64), default="gemini-3.8-flash", nullable=False
+    )
+    gemini_decision_api_key_enc: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    gemini_use_same_key: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    radar_daily_token_budget: Mapped[int] = mapped_column(Integer, default=1500000, nullable=False)
+    screen_daily_token_budget: Mapped[int] = mapped_column(Integer, default=500000, nullable=False)
+    decision_daily_token_budget: Mapped[int] = mapped_column(Integer, default=1000000, nullable=False)
     global_scan_interval_sec: Mapped[int] = mapped_column(Integer, default=300, nullable=False)
 
     # Hard Risk Locks (Below AI layer — V5 Section 7 defaults, all configurable)

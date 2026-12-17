@@ -1088,14 +1088,30 @@ def update_scanner_config(payload: ScannerConfigSchema, db: Session = Depends(ge
 
 @router.get("/prompt-preview")
 def get_prompt_preview(symbol: str = "GOLD#", db: Session = Depends(get_db)):
-    """Render the exact institutional supervisor prompt for UI preview."""
+    """Render the exact institutional supervisor prompt for UI preview, plus daily per-model token usage."""
+    from backend.app.ai_brain.usage_tracker import get_daily_llm_usage
+
     resolved = resolve_broker_symbol(symbol, db)
     rendered = gemini_supervisor.get_rendered_supervisor_prompt(resolved, db=db)
+    daily_usage = get_daily_llm_usage(db=db)
     return {
         "status": "SUCCESS",
         "symbol": resolved,
         "prompt_template": INSTITUTIONAL_SUPERVISOR_SYSTEM_PROMPT,
         "rendered_prompt": rendered,
+        "daily_tokens_by_model": daily_usage.get("by_model", {}),
+        "daily_token_usage": {
+            "date_utc": daily_usage.get("date_utc"),
+            "total_tokens": daily_usage.get("total_tokens", 0),
+            "radar_tokens_today": daily_usage.get("radar_tokens_today", 0),
+            "radar_daily_token_budget": daily_usage.get("radar_daily_token_budget", 1500000),
+            "screen_model": daily_usage.get("screen_model"),
+            "screen_tokens_today": daily_usage.get("screen_tokens_today", 0),
+            "screen_daily_token_budget": daily_usage.get("screen_daily_token_budget", 500000),
+            "decision_model": daily_usage.get("decision_model"),
+            "decision_tokens_today": daily_usage.get("decision_tokens_today", 0),
+            "decision_daily_token_budget": daily_usage.get("decision_daily_token_budget", 1000000),
+        },
     }
 
 

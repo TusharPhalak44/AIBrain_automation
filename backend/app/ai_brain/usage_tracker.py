@@ -15,6 +15,7 @@ DEFAULT_RATES: Dict[str, Tuple[Decimal, Decimal, Decimal, bool]] = {
     # model_id: (input_rate, output_rate, cached_rate, is_free_tier_eligible)
     "gemini-3.8-flash": (Decimal("0.75"), Decimal("3.75"), Decimal("0.075"), True),
     "gemini-3.6-flash": (Decimal("0.50"), Decimal("3.00"), Decimal("0.05"), True),
+    "gemini-3.5-flash": (Decimal("0.35"), Decimal("2.50"), Decimal("0.035"), True),
     "gemini-3-flash-preview": (Decimal("0.50"), Decimal("3.00"), Decimal("0.05"), True),
     "gemini-3.5-flash-lite": (Decimal("0.30"), Decimal("2.50"), Decimal("0.03"), True),
     "gemini-3.1-pro-preview": (Decimal("2.00"), Decimal("12.00"), Decimal("0.20"), False),
@@ -207,17 +208,37 @@ def get_daily_llm_usage(
         total_cost = sum(float(r.estimated_cost_usd or 0.0) for r in rows)
 
         by_model: Dict[str, Dict[str, Any]] = {}
+        radar_tokens_today = 0
+        screen_tokens_today = 0
+        decision_tokens_today = 0
+        radar_purposes = {"LIVE_SCAN", "MANUAL_SCAN", "SCREEN_SCAN", "DECISION_SCAN", "SHADOW_SCAN"}
         for r in rows:
             m = str(r.model_id or "unknown")
             ent = by_model.setdefault(
                 m,
                 {"calls": 0, "prompt_tokens": 0, "output_tokens": 0, "total_tokens": 0, "estimated_cost_usd": 0.0},
             )
+            t_tok = int(r.total_tokens or 0)
             ent["calls"] += 1
             ent["prompt_tokens"] += int(r.prompt_tokens or 0)
             ent["output_tokens"] += int(r.output_tokens or 0)
-            ent["total_tokens"] += int(r.total_tokens or 0)
+            ent["total_tokens"] += t_tok
             ent["estimated_cost_usd"] = round(ent["estimated_cost_usd"] + float(r.estimated_cost_usd or 0.0), 6)
+            purpose = str(r.call_purpose or "").upper()
+            if purpose in radar_purposes:
+                radar_tokens_today += t_tok
+            if purpose == "SCREEN_SCAN":
+                screen_tokens_today += t_tok
+            elif purpose in {"DECISION_SCAN", "LIVE_SCAN", "MANUAL_SCAN", "STRATEGY_RESEARCH"} or "RESEARCH" in purpose:
+                decision_tokens_today += t_tok
+
+        st = db.query(AppSettings).filter_by(id=1).first()
+        screen_model_cfg = (getattr(st, "gemini_screen_model", None) or "gemini-3.5-flash").strip() if st else "gemini-3.5-flash"
+        decision_model_cfg = (
+            getattr(st, "gemini_decision_model", None)
+            or getattr(st, "gemini_live_model", None)
+            or "gemini-3.8-flash"
+        ).strip() if st else "gemini-3.8-flash"
 
         return {
             "date_utc": day_start.strftime("%Y-%m-%d"),
@@ -225,13 +246,27 @@ def get_daily_llm_usage(
             "prompt_tokens": prompt_t,
             "output_tokens": output_t,
             "total_tokens": total_t,
+            "radar_tokens_today": radar_tokens_today,
+            "screen_tokens_today": screen_tokens_today,
+            "decision_tokens_today": decision_tokens_today,
+            "radar_daily_token_budget": int(getattr(st, "radar_daily_token_budget", 1500000) or 1500000) if st else 1500000,
+            "screen_daily_token_budget": int(getattr(st, "screen_daily_token_budget", 500000) or 500000) if st else 500000,
+            "decision_daily_token_budget": int(getattr(st, "decision_daily_token_budget", 1000000) or 1000000) if st else 1000000,
+            "screen_model": screen_model_cfg,
+            "decision_model": decision_model_cfg,
             "estimated_cost_usd": round(total_cost, 6),
             "by_model": by_model,
-            "llm_fast_model": settings.LLM_FAST_MODEL,
-            "llm_reasoning_model": settings.LLM_REASONING_MODEL,
+            "llm_fast_model": screen_model_cfg,
+            "llm_reasoning_model": decision_model_cfg,
         }
     finally:
         if close_db:
             db.close()
+
+
+def get_daily_radar_tokens(db: Optional[Session] = None) -> int:
+    """Return total radar tokens consumed today (UTC)."""
+    usage = get_daily_llm_usage(db=db)
+    return int(usage.get("radar_tokens_today", 0) or 0)
 
 

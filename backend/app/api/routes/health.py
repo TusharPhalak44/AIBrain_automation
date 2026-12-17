@@ -52,10 +52,12 @@ async def get_health(request: Request, db: Session = Depends(get_db)):
         }
 
     from backend.app.ai_brain.scheduler import scheduler
+    from backend.app.ai_brain.usage_tracker import get_daily_llm_usage
     from backend.app.core.logging_config import get_error_count_last_1h
     from backend.app.core.startup_validator import validate_startup_auto_readiness
 
     startup_check = validate_startup_auto_readiness(db, enforce_downgrade=False) if db_ok else {"auto_ready": False, "warnings": ["DB disconnected"]}
+    daily_llm = get_daily_llm_usage(db=db) if db_ok else {}
 
     return {
         "status": status_val,
@@ -63,6 +65,19 @@ async def get_health(request: Request, db: Session = Depends(get_db)):
         "current_time_ist": to_ist_str(now),
         "errors_last_1h": get_error_count_last_1h(),
         "gemini_calls": scheduler.get_gemini_call_counters(),
+        "daily_tokens_by_model": daily_llm.get("by_model", {}),
+        "daily_token_usage": {
+            "date_utc": daily_llm.get("date_utc"),
+            "total_tokens": daily_llm.get("total_tokens", 0),
+            "radar_tokens_today": daily_llm.get("radar_tokens_today", 0),
+            "radar_daily_token_budget": daily_llm.get("radar_daily_token_budget", 1500000),
+            "screen_model": daily_llm.get("screen_model"),
+            "screen_tokens_today": daily_llm.get("screen_tokens_today", 0),
+            "screen_daily_token_budget": daily_llm.get("screen_daily_token_budget", 500000),
+            "decision_model": daily_llm.get("decision_model"),
+            "decision_tokens_today": daily_llm.get("decision_tokens_today", 0),
+            "decision_daily_token_budget": daily_llm.get("decision_daily_token_budget", 1000000),
+        },
         "startup_validation": startup_check,
         "components": {
             "mysql": {

@@ -27,6 +27,14 @@ class SettingsUpdateSchema(BaseModel):
     gemini_api_key: Optional[str] = Field(None, description="Plain Gemini API Key (or bullet masked)")
     gemini_live_model: Optional[str] = None
     gemini_forensic_model: Optional[str] = None
+    gemini_screen_model: Optional[str] = None
+    gemini_screen_api_key: Optional[str] = Field(None, description="Plain Screen Gemini API Key (or masked)")
+    gemini_decision_model: Optional[str] = None
+    gemini_decision_api_key: Optional[str] = Field(None, description="Plain Decision Gemini API Key (or masked)")
+    gemini_use_same_key: Optional[bool] = None
+    radar_daily_token_budget: Optional[int] = None
+    screen_daily_token_budget: Optional[int] = None
+    decision_daily_token_budget: Optional[int] = None
     global_scan_interval_sec: Optional[int] = None
     scalp_risk_pct: Optional[float] = None
     swing_risk_pct: Optional[float] = None
@@ -68,21 +76,50 @@ class SettingsUpdateSchema(BaseModel):
 
 class TestGeminiKeySchema(BaseModel):
     api_key: Optional[str] = None
-    model: Optional[str] = "gemini-3.8-flash"
+    model: Optional[str] = None
+    role: Optional[str] = Field(None, description="'screen' or 'decision'")
 
 
-def _serialize_settings(st: AppSettings) -> Dict[str, Any]:
+def _serialize_settings(st: AppSettings, db: Optional[Session] = None) -> Dict[str, Any]:
+    from backend.app.ai_brain.usage_tracker import get_daily_llm_usage
+
     gemini_plain = crypto_vault.decrypt_secret(st.gemini_api_key_enc) if st.gemini_api_key_enc else ""
+    screen_enc = getattr(st, "gemini_screen_api_key_enc", None)
+    decision_enc = getattr(st, "gemini_decision_api_key_enc", None)
+    screen_plain = crypto_vault.decrypt_secret(screen_enc) if screen_enc else ""
+    decision_plain = crypto_vault.decrypt_secret(decision_enc) if decision_enc else ""
+    use_same_key = bool(getattr(st, "gemini_use_same_key", True))
+    eff_decision_plain = decision_plain or gemini_plain
+    eff_screen_plain = eff_decision_plain if use_same_key else (screen_plain or gemini_plain)
     tg_plain = crypto_vault.decrypt_secret(st.telegram_bot_token_enc) if st.telegram_bot_token_enc else ""
+    daily_usage = get_daily_llm_usage(db=db) if db is not None else {}
 
     return {
         "id": st.id,
         "active_account_type": st.active_account_type,
         "execution_mode": st.execution_mode,
-        "gemini_api_key_masked": crypto_vault.mask_secret(gemini_plain) if gemini_plain else "",
-        "has_gemini_api_key": bool(gemini_plain),
+        "gemini_api_key_masked": crypto_vault.mask_secret(eff_decision_plain) if eff_decision_plain else "",
+        "has_gemini_api_key": bool(eff_decision_plain),
         "gemini_live_model": st.gemini_live_model,
         "gemini_forensic_model": st.gemini_forensic_model,
+        "gemini_screen_model": getattr(st, "gemini_screen_model", None) or "gemini-3.5-flash",
+        "gemini_screen_api_key_masked": crypto_vault.mask_secret(eff_screen_plain) if eff_screen_plain else "",
+        "has_gemini_screen_api_key": bool(eff_screen_plain),
+        "gemini_decision_model": getattr(st, "gemini_decision_model", None) or st.gemini_live_model or "gemini-3.8-flash",
+        "gemini_decision_api_key_masked": crypto_vault.mask_secret(eff_decision_plain) if eff_decision_plain else "",
+        "has_gemini_decision_api_key": bool(eff_decision_plain),
+        "gemini_use_same_key": use_same_key,
+        "radar_daily_token_budget": int(getattr(st, "radar_daily_token_budget", 1500000) or 1500000),
+        "screen_daily_token_budget": int(getattr(st, "screen_daily_token_budget", 500000) or 500000),
+        "decision_daily_token_budget": int(getattr(st, "decision_daily_token_budget", 1000000) or 1000000),
+        "ai_models_usage": {
+            "date_utc": daily_usage.get("date_utc"),
+            "total_tokens": daily_usage.get("total_tokens", 0),
+            "radar_tokens_today": daily_usage.get("radar_tokens_today", 0),
+            "screen_tokens_today": daily_usage.get("screen_tokens_today", 0),
+            "decision_tokens_today": daily_usage.get("decision_tokens_today", 0),
+            "by_model": daily_usage.get("by_model", {}),
+        },
         "global_scan_interval_sec": st.global_scan_interval_sec,
         "scalp_risk_pct": float(st.scalp_risk_pct),
         "swing_risk_pct": float(st.swing_risk_pct),
@@ -141,7 +178,7 @@ def get_settings(db: Session = Depends(get_db)):
         db.commit()
         db.refresh(st)
 
-    return _serialize_settings(st)
+    return _serialize_settings(st, db=db)
 
 
 def _apply_settings_update(payload: SettingsUpdateSchema, db: Session) -> AppSettings:
@@ -257,12 +294,50 @@ def _apply_settings_update(payload: SettingsUpdateSchema, db: Session) -> AppSet
         st.max_total_open_risk_usd = Decimal(str(max(5.0, float(payload.max_total_open_risk_usd))))
 
     # Secret encryption with bullet mask protection & key sanitization
+    if payload.gemini_screen_model is not None and payload.gemini_screen_model.strip():
+        st.gemini_screen_model = payload.gemini_screen_model.strip().removeprefix("models/")
+        gemini_supervisor.reload_client()
+    if payload.gemini_decision_model is not None and payload.gemini_decision_model.strip():
+        clean_dm = payload.gemini_decision_model.strip().removeprefix("models/")
+        st.gemini_decision_model = clean_dm
+        st.gemini_live_model = clean_dm
+        gemini_supervisor.reload_client()
+    if payload.gemini_use_same_key is not None:
+        st.gemini_use_same_key = bool(payload.gemini_use_same_key)
+        gemini_supervisor.reload_client()
+    if payload.radar_daily_token_budget is not None:
+        st.radar_daily_token_budget = max(50_000, int(payload.radar_daily_token_budget))
+    if payload.screen_daily_token_budget is not None:
+        st.screen_daily_token_budget = max(25_000, int(payload.screen_daily_token_budget))
+    if payload.decision_daily_token_budget is not None:
+        st.decision_daily_token_budget = max(25_000, int(payload.decision_daily_token_budget))
+
     if payload.gemini_api_key is not None and payload.gemini_api_key.strip():
         raw_in = payload.gemini_api_key.strip()
         if not crypto_vault.is_masked_value(raw_in) and raw_in != "••••••••":
             clean_key = sanitize_gemini_api_key(raw_in)
             if clean_key:
                 st.gemini_api_key_enc = crypto_vault.encrypt_secret(clean_key)
+                if getattr(st, "gemini_use_same_key", True):
+                    st.gemini_decision_api_key_enc = st.gemini_api_key_enc
+                gemini_supervisor.reload_client()
+
+    if payload.gemini_decision_api_key is not None and payload.gemini_decision_api_key.strip():
+        raw_in = payload.gemini_decision_api_key.strip()
+        if not crypto_vault.is_masked_value(raw_in) and raw_in != "••••••••":
+            clean_key = sanitize_gemini_api_key(raw_in)
+            if clean_key:
+                enc = crypto_vault.encrypt_secret(clean_key)
+                st.gemini_decision_api_key_enc = enc
+                st.gemini_api_key_enc = enc
+                gemini_supervisor.reload_client()
+
+    if payload.gemini_screen_api_key is not None and payload.gemini_screen_api_key.strip():
+        raw_in = payload.gemini_screen_api_key.strip()
+        if not crypto_vault.is_masked_value(raw_in) and raw_in != "••••••••":
+            clean_key = sanitize_gemini_api_key(raw_in)
+            if clean_key:
+                st.gemini_screen_api_key_enc = crypto_vault.encrypt_secret(clean_key)
                 gemini_supervisor.reload_client()
 
     if payload.telegram_bot_token is not None and payload.telegram_bot_token.strip():
@@ -280,7 +355,7 @@ def _apply_settings_update(payload: SettingsUpdateSchema, db: Session) -> AppSet
 def update_settings(payload: SettingsUpdateSchema, db: Session = Depends(get_db)):
     """Update settings while guaranteeing that masked values NEVER overwrite encrypted secrets."""
     st = _apply_settings_update(payload, db)
-    serialized = _serialize_settings(st)
+    serialized = _serialize_settings(st, db=db)
     return {
         "status": "SUCCESS",
         "message": "Settings updated successfully",
@@ -294,10 +369,11 @@ def list_gemini_models(db: Session = Depends(get_db)):
     """List available Gemini 3.x models for the configured API key with recommended defaults."""
     st = db.query(AppSettings).filter_by(id=1).first()
     default_models = [
-        {"id": "gemini-3.8-flash", "display_name": "gemini-3.8-flash (Recommended: Low Latency Live Scanner - Free & Paid)"},
-        {"id": "gemini-3.5-flash-lite", "display_name": "gemini-3.5-flash-lite (Ultra-Low Latency - Free & Paid)"},
-        {"id": "gemini-3.6-flash", "display_name": "gemini-3.6-flash (Fast Multimodal - Free & Paid)"},
-        {"id": "gemini-3-flash-preview", "display_name": "gemini-3-flash-preview (Gemini 3 Preview - Free Tier Safe)"},
+        {"id": "gemini-3.8-flash", "display_name": "gemini-3.8-flash (Decision Default — Full Plan & Research)"},
+        {"id": "gemini-3.5-flash", "display_name": "gemini-3.5-flash (Screen Default — Fast Compact Filter)"},
+        {"id": "gemini-3.5-flash-lite", "display_name": "gemini-3.5-flash-lite (Ultra-Low Latency — Free & Paid)"},
+        {"id": "gemini-3.6-flash", "display_name": "gemini-3.6-flash (Fast Multimodal — Free & Paid)"},
+        {"id": "gemini-3-flash-preview", "display_name": "gemini-3-flash-preview (Gemini 3 Preview — Free Tier Safe)"},
         {"id": "gemini-3.1-pro-preview", "display_name": "gemini-3.1-pro-preview (Paid Billing Tier Only: Deep Reasoning)"},
     ]
 
@@ -334,13 +410,17 @@ def test_gemini_key(payload: Optional[TestGeminiKeySchema] = None, db: Session =
     st = db.query(AppSettings).filter_by(id=1).first()
     key_to_test = None
 
+    role = (payload.role or "").strip().lower() if payload else ""
     if payload and payload.api_key and payload.api_key.strip():
         k = payload.api_key.strip()
         if not crypto_vault.is_masked_value(k) and k != "••••••••":
             key_to_test = sanitize_gemini_api_key(k)
 
-    if not key_to_test and st and st.gemini_api_key_enc:
-        key_to_test = sanitize_gemini_api_key(crypto_vault.decrypt_secret(st.gemini_api_key_enc))
+    if not key_to_test and st:
+        resolved_key, _ = gemini_supervisor._resolve_role_key_and_model(
+            st, "screen" if role == "screen" else "decision"
+        )
+        key_to_test = resolved_key or None
 
     if not key_to_test:
         raise HTTPException(
@@ -348,7 +428,12 @@ def test_gemini_key(payload: Optional[TestGeminiKeySchema] = None, db: Session =
             detail={"error": "NO_API_KEY", "message": "No Gemini API key provided or saved in database."},
         )
 
-    raw_model = (payload.model if payload and payload.model else None) or (st.gemini_live_model if st else "gemini-3.8-flash")
+    default_for_role = (
+        (getattr(st, "gemini_screen_model", None) or "gemini-3.5-flash")
+        if role == "screen"
+        else (getattr(st, "gemini_decision_model", None) or (st.gemini_live_model if st else None) or "gemini-3.8-flash")
+    )
+    raw_model = (payload.model if payload and payload.model else None) or default_for_role
     target_model = raw_model.strip().removeprefix("models/")
     if "2.5" in target_model or "2.0" in target_model:
         target_model = "gemini-3.8-flash"

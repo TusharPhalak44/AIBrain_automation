@@ -508,6 +508,14 @@ def build_gemini_client(api_key: str, *, prefer_vertex: bool = False) -> Tuple[g
     return genai.Client(api_key=cleaned, http_options={"api_version": "v1beta"}), "AI_STUDIO"
 
 
+class ScreenVerdictSchema(BaseModel):
+    """Compact Stage-0 screen output returned by the fast SCREEN model."""
+
+    bias: str = Field(..., description="BULLISH, BEARISH, or NEUTRAL")
+    setup_present: bool = Field(..., description="True only if an actionable near-term setup exists")
+    zone: str = Field(default="", description="Short price zone or structure level (e.g. '2640-2645 M15 demand')")
+
+
 class GeminiSupervisor:
     """Supervises live pair setups and writes analysis reports."""
 
@@ -515,17 +523,78 @@ class GeminiSupervisor:
         self._cached_api_key: Optional[str] = None
         self._client: Optional[genai.Client] = None
         self._model_name: str = "gemini-3.8-flash"
+        self._cached_screen_api_key: Optional[str] = None
+        self._screen_client: Optional[genai.Client] = None
+        self._screen_model_name: str = "gemini-3.5-flash"
 
     def reload_client(self) -> None:
-        """Reset cached client to force re-initialization on next call."""
+        """Reset cached clients to force re-initialization on next call."""
         self._cached_api_key = None
         self._client = None
-        logger.info("Reset Gemini supervisor client cache.")
+        self._cached_screen_api_key = None
+        self._screen_client = None
+        logger.info("Reset Gemini supervisor client cache (screen + decision).")
 
-    def get_client(self, db: Optional[Session] = None) -> Tuple[Optional[genai.Client], str]:
-        """
-        Dynamically initialize or refresh google-genai Client whenever API key changes in MySQL.
-        """
+    def _resolve_role_key_and_model(self, st: Optional[AppSettings], role: str) -> Tuple[str, str]:
+        """Resolve (raw_api_key, model_name) for 'screen' or 'decision' from AppSettings (no hardcoded call-site models)."""
+        if not st:
+            return "", ("gemini-3.5-flash" if role == "screen" else "gemini-3.8-flash")
+
+        use_same = bool(getattr(st, "gemini_use_same_key", True))
+        if role == "screen":
+            raw_model = (
+                getattr(st, "gemini_screen_model", None) or "gemini-3.5-flash"
+            ).strip().removeprefix("models/")
+            enc = (
+                getattr(st, "gemini_decision_api_key_enc", None)
+                or st.gemini_api_key_enc
+                or getattr(st, "gemini_screen_api_key_enc", None)
+            ) if use_same else (
+                getattr(st, "gemini_screen_api_key_enc", None)
+                or st.gemini_api_key_enc
+            )
+        else:
+            raw_model = (
+                getattr(st, "gemini_decision_model", None)
+                or st.gemini_live_model
+                or "gemini-3.8-flash"
+            ).strip().removeprefix("models/")
+            enc = (
+                getattr(st, "gemini_decision_api_key_enc", None)
+                or st.gemini_api_key_enc
+            )
+
+        raw_key = sanitize_gemini_api_key(crypto_vault.decrypt_secret(enc)) if enc else ""
+        return raw_key, raw_model
+
+    def get_screen_client(self, db: Optional[Session] = None) -> Tuple[Optional[genai.Client], str]:
+        """Dynamically initialize or refresh the SCREEN tier google-genai Client from AppSettings."""
+        close_db = False
+        if db is None:
+            db = SessionLocal()
+            close_db = True
+        try:
+            st = db.query(AppSettings).filter_by(id=1).first()
+            raw_key, raw_model = self._resolve_role_key_and_model(st, "screen")
+            self._screen_model_name = raw_model or self._screen_model_name
+            if not raw_key:
+                return None, self._screen_model_name
+            if raw_key != self._cached_screen_api_key or self._screen_client is None:
+                self._screen_client, key_mode = build_gemini_client(raw_key)
+                self._cached_screen_api_key = raw_key
+                logger.info(
+                    f"Initialized SCREEN google-genai Client ({key_mode}) with model: {self._screen_model_name}"
+                )
+            return self._screen_client, self._screen_model_name
+        except Exception as e:
+            logger.warning(f"Failed to initialize SCREEN google-genai Client: {e}")
+            return None, self._screen_model_name
+        finally:
+            if close_db:
+                db.close()
+
+    def get_decision_client(self, db: Optional[Session] = None) -> Tuple[Optional[genai.Client], str]:
+        """Dynamically initialize or refresh the DECISION tier google-genai Client from AppSettings."""
         close_db = False
         if db is None:
             db = SessionLocal()
@@ -533,27 +602,173 @@ class GeminiSupervisor:
 
         try:
             st = db.query(AppSettings).filter_by(id=1).first()
-            if not st or not st.gemini_api_key_enc:
-                return None, self._model_name
-
-            raw_key = sanitize_gemini_api_key(crypto_vault.decrypt_secret(st.gemini_api_key_enc))
+            raw_key, raw_model = self._resolve_role_key_and_model(st, "decision")
+            # Auto-migrate deprecated 2.5 or 2.0 models in live setting
+            if raw_model and ("2.5" in raw_model or "2.0" in raw_model):
+                raw_model = "gemini-3.8-flash"
+            self._model_name = raw_model or self._model_name
             if not raw_key:
                 return None, self._model_name
-            raw_model = (st.gemini_live_model or "gemini-3.8-flash").strip().removeprefix("models/")
-            # Auto-migrate deprecated 2.5 or 3.1-pro models in live setting
-            if "2.5" in raw_model or "2.0" in raw_model or "3.1-pro" in raw_model:
-                raw_model = "gemini-3.8-flash"
-            self._model_name = raw_model
 
             if raw_key != self._cached_api_key or self._client is None:
                 self._client, key_mode = build_gemini_client(raw_key)
                 self._cached_api_key = raw_key
-                logger.info(f"Initialized google-genai Client ({key_mode}) with model: {self._model_name}")
+                logger.info(
+                    f"Initialized DECISION google-genai Client ({key_mode}) with model: {self._model_name}"
+                )
 
             return self._client, self._model_name
         except Exception as e:
-            logger.warning(f"Failed to initialize google-genai Client: {e}")
+            logger.warning(f"Failed to initialize DECISION google-genai Client: {e}")
             return None, self._model_name
+        finally:
+            if close_db:
+                db.close()
+
+    def get_client(self, db: Optional[Session] = None) -> Tuple[Optional[genai.Client], str]:
+        """Backward-compatible alias returning the DECISION tier client and model."""
+        return self.get_decision_client(db=db)
+
+    def _safe_wait_output(self, packet: MarketPacket, reason: str) -> GeminiSupervisoryOutput:
+        """Strict WAIT output used on any Gemini API error or timeout (never trade)."""
+        return GeminiSupervisoryOutput(
+            decision="WAIT",
+            direction="NONE",
+            trade_style="NONE",
+            confidence_score=0,
+            market_regime="UNCERTAIN",
+            risk_assessment="SAFE_WAIT_ON_LLM_FAILURE",
+            entry_price=None,
+            stop_loss=None,
+            take_profit_1=None,
+            take_profit_2=None,
+            trade_plan_thesis=f"WAIT: {reason}",
+            reasons=[reason],
+            invalidation_condition="Wait for next healthy model evaluation.",
+        )
+
+    async def screen_pair(
+        self,
+        packet: MarketPacket,
+        account_type: str = "DEMO",
+        db: Optional[Session] = None,
+        call_purpose: str = "SCREEN_SCAN",
+    ) -> Dict[str, Any]:
+        """
+        Tier-1 SCREEN model: compact prompt returning ONLY {bias, setup_present, zone}.
+        Any failure or timeout returns setup_present=False (safe WAIT, never trade).
+        """
+        import asyncio
+        from backend.app.core.config import settings as app_cfg
+
+        close_db = False
+        if db is None:
+            db = SessionLocal()
+            close_db = True
+        try:
+            client, screen_model = self.get_screen_client(db=db)
+            if client is None:
+                return {
+                    "bias": "NEUTRAL",
+                    "setup_present": False,
+                    "zone": "",
+                    "model_used": screen_model,
+                    "tokens_used": 0,
+                    "latency_ms": 0,
+                    "error": "NO_SCREEN_API_KEY",
+                }
+
+            htf_cons = (packet.htf_bias_consensus or {}).get("consensus", "NEUTRAL")
+            m15 = (packet.timeframe_breakdown or {}).get("M15", {})
+            h1 = (packet.timeframe_breakdown or {}).get("H1", {})
+            compact = {
+                "sym": packet.symbol,
+                "sess": packet.session_tag,
+                "bid": packet.bid,
+                "spread": packet.spread_points,
+                "atr": round(float(getattr(packet, "atr14", 0.0) or 0.0), 5),
+                "htf": htf_cons,
+                "h1_trend": h1.get("trend"),
+                "m15_trend": m15.get("trend"),
+                "m15_rsi": m15.get("rsi14"),
+                "m15_highs": (m15.get("key_highs") or [])[:2],
+                "m15_lows": (m15.get("key_lows") or [])[:2],
+                "pdh": packet.pdh,
+                "pdl": packet.pdl,
+                "cands": list((packet.candidate_signals or {}).keys()),
+                "news": bool((packet.news_blackout or {}).get("is_blackout")),
+            }
+            prompt = (
+                "Fast FX/CFD setup screener. Given compact market snapshot JSON, reply ONLY with "
+                "{bias: BULLISH|BEARISH|NEUTRAL, setup_present: true|false, zone: short price zone}. "
+                "Set setup_present=true ONLY if price is near a clean actionable structure/pullback/breakout "
+                "aligned with HTF or clear range extreme.\n"
+                f"{json.dumps(compact, separators=(',', ':'))}"
+            )
+            timeout_sec = max(5.0, float(getattr(app_cfg, "LLM_REQUEST_TIMEOUT_SEC", 20.0) or 20.0))
+            t0 = time.perf_counter()
+            resp = await asyncio.wait_for(
+                client.aio.models.generate_content(
+                    model=screen_model,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        response_schema=ScreenVerdictSchema,
+                        temperature=0.1,
+                        max_output_tokens=160,
+                    ),
+                ),
+                timeout=timeout_sec,
+            )
+            latency_ms = int((time.perf_counter() - t0) * 1000)
+            ledger = record_gemini_usage(
+                db=db,
+                model_id=screen_model,
+                call_purpose=call_purpose,
+                response=resp,
+                latency_ms=latency_ms,
+                symbol=packet.symbol,
+                account_type=account_type,
+            )
+            tokens_used = int(ledger.total_tokens) if ledger else 0
+            if not resp or not resp.text:
+                return {
+                    "bias": "NEUTRAL",
+                    "setup_present": False,
+                    "zone": "",
+                    "model_used": screen_model,
+                    "tokens_used": tokens_used,
+                    "latency_ms": latency_ms,
+                    "error": "EMPTY_SCREEN_RESPONSE",
+                }
+            parsed = ScreenVerdictSchema(**json.loads(resp.text))
+            bias_clean = (parsed.bias or "NEUTRAL").strip().upper()
+            if bias_clean not in ("BULLISH", "BEARISH", "NEUTRAL"):
+                bias_clean = "NEUTRAL"
+            logger.info(
+                f"[SCREEN] {packet.symbol} model={screen_model} tokens={tokens_used} "
+                f"latency={latency_ms}ms bias={bias_clean} setup_present={parsed.setup_present} zone={parsed.zone}"
+            )
+            return {
+                "bias": bias_clean,
+                "setup_present": bool(parsed.setup_present),
+                "zone": (parsed.zone or "")[:120],
+                "model_used": screen_model,
+                "tokens_used": tokens_used,
+                "latency_ms": latency_ms,
+                "error": None,
+            }
+        except Exception as exc:
+            logger.warning(f"[SCREEN] {packet.symbol} failed/timed out ({exc}) -> WAIT (setup_present=False)")
+            return {
+                "bias": "NEUTRAL",
+                "setup_present": False,
+                "zone": "",
+                "model_used": self._screen_model_name,
+                "tokens_used": 0,
+                "latency_ms": 0,
+                "error": str(exc)[:200],
+            }
         finally:
             if close_db:
                 db.close()
@@ -1237,17 +1452,24 @@ class GeminiSupervisor:
 
                     dyn_system_instruction = build_supervisor_prompt(prompt_context)
 
+                    import asyncio
+                    from backend.app.core.config import settings as app_cfg
+                    llm_timeout_sec = max(5.0, float(getattr(app_cfg, "LLM_REQUEST_TIMEOUT_SEC", 25.0) or 25.0))
+
                     for try_m in ordered_models:
                         try:
                             t0 = time.perf_counter()
-                            response = await client.aio.models.generate_content(
-                                model=try_m,
-                                contents=user_content,
-                                config=types.GenerateContentConfig(
-                                    system_instruction=dyn_system_instruction,
-                                    response_mime_type="application/json",
-                                    response_schema=GeminiSupervisoryOutput,
+                            response = await asyncio.wait_for(
+                                client.aio.models.generate_content(
+                                    model=try_m,
+                                    contents=user_content,
+                                    config=types.GenerateContentConfig(
+                                        system_instruction=dyn_system_instruction,
+                                        response_mime_type="application/json",
+                                        response_schema=GeminiSupervisoryOutput,
+                                    ),
                                 ),
+                                timeout=llm_timeout_sec,
                             )
                             latency_ms = int((time.perf_counter() - t0) * 1000)
                             if response and response.text:
@@ -1255,16 +1477,19 @@ class GeminiSupervisor:
                                 break
                         except Exception as try_e:
                             last_err = try_e
-                            logger.info(f"Gemini model '{try_m}' unavailable ({try_e}); attempting fallback...")
+                            logger.info(f"Gemini model '{try_m}' unavailable/timed out ({try_e}); attempting fallback...")
 
                     if response and response.text:
                         parsed = json.loads(response.text)
                         analysis_result = GeminiSupervisoryOutput(**parsed)
                     else:
-                        logger.warning(f"All Gemini models exhausted ({last_err}); falling back to deterministic supervision.")
+                        logger.warning(f"All Gemini models exhausted ({last_err}); returning strict WAIT (never trade).")
+                        analysis_result = self._safe_wait_output(
+                            packet, f"Gemini decision model unavailable/timed out ({last_err})"
+                        )
                 except Exception as e:
-                    logger.warning(f"Gemini API call failed ({e}); switching to deterministic supervisor.")
-                    analysis_result = None
+                    logger.warning(f"Gemini API call failed ({e}); returning strict WAIT (never trade).")
+                    analysis_result = self._safe_wait_output(packet, f"Gemini decision error ({e})")
 
             if analysis_result is None:
                 analysis_result = self._fallback_deterministic_supervision(packet, active_rules, pattern_memory)

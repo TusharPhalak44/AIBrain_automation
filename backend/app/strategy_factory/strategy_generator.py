@@ -1406,11 +1406,11 @@ class StrategyGenerator:
         from backend.app.ai_brain.gemini_supervisor import gemini_supervisor
         from backend.app.ai_brain.usage_tracker import record_gemini_usage
 
-        client, _ = gemini_supervisor.get_client(db=db)
+        client, decision_model = gemini_supervisor.get_decision_client(db=db)
         if client is None:
             return None
 
-        reasoning_model = (settings.LLM_REASONING_MODEL or "gemini-3.6-flash").strip().removeprefix("models/")
+        reasoning_model = (decision_model or settings.LLM_REASONING_MODEL or "gemini-3.8-flash").strip().removeprefix("models/")
         self._last_llm_model_used = reasoning_model
         t0 = time.perf_counter()
 
