@@ -24,7 +24,13 @@ SOLUSD# and XRPUSD# spreads on this account are far above any sane cap, so they 
 from typing import Dict, Optional, Tuple
 
 # SWING stops must be at least this multiple of H1 ATR(14) (in addition to the 1.2 x M15 ATR noise floor).
-SWING_H1_ATR_SL_FLOOR_MULT = 1.0
+# Dec 2026 replay (7 pairs, Jun-Dec, net of spread): moving SWING stops from 1.0x H1 ATR to beyond the H1 swing with a
+# 1.5x floor cut the average loss per trade in both the discovery and the hold-out half. Lot size shrinks to match.
+SWING_H1_ATR_SL_FLOOR_MULT = 1.5
+SWING_H1_ATR_SL_MAX_MULT = 3.0
+SWING_TP1_FALLBACK_R = 1.5
+SWING_TP1_MAX_R = 2.0
+SWING_TP2_FALLBACK_R = 2.5
 
 # Legacy caps, still used for any symbol that has no calibrated entry.
 LEGACY_SPREAD_CAP_PCT: Dict[str, float] = {"SCALP": 15.0, "SWING": 6.0}

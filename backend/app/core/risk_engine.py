@@ -234,8 +234,8 @@ class RiskEngine:
         3. Spread friction check (per-pair / per-mode cap from `core.friction_caps`, shared with the Gemini prompt):
            spread / abs(entry - sl) <= get_max_spread_pct_of_sl(symbol, mode) / 100
         4. Blended R:R Floor (after spread deduction):
-           SCALP: TP1 >= 1.15R, TP2 >= 1.80R, Blended (0.70*RR_TP1 + 0.30*RR_TP2) >= 1.50R
-           SWING: TP1 >= 1.30R, TP2 >= 2.00R, Blended (0.70*RR_TP1 + 0.30*RR_TP2) >= 1.65R
+           TP1 >= get_min_tp1_rr(mode) and Blended (0.70*RR_TP1 + 0.30*RR_TP2) >= get_min_blended_rr(mode).
+           The MIN_*_RR_* constants at the top of this module are the only place these numbers live.
         """
         if entry <= 0 or sl <= 0 or tp1 <= 0:
             return False, "Invalid price: entry, SL, and TP1 must be > 0"

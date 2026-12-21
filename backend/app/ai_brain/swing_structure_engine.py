@@ -27,7 +27,14 @@ from backend.app.strategy_lab.indicators import (
     detect_liquidity_sweep,
 )
 from backend.app.core.instruments import get_symbol_spec
-from backend.app.core.friction_caps import SWING_H1_ATR_SL_FLOOR_MULT
+from backend.app.core.friction_caps import (
+    SWING_H1_ATR_SL_FLOOR_MULT,
+    SWING_H1_ATR_SL_MAX_MULT,
+    SWING_TP1_FALLBACK_R,
+    SWING_TP1_MAX_R,
+    SWING_TP2_FALLBACK_R,
+)
+from backend.app.core.risk_engine import get_min_tp1_rr
 
 logger = logging.getLogger(__name__)
 
@@ -208,6 +215,70 @@ def _classify_single_tf_bias(
     return {"bias": "NEUTRAL", "reason": "Mixed EMA/price alignment", "close": c, "ema21": v21, "ema50": v50}
 
 
+# Trend-quality filter (one definition, used by the scan, the M1 watcher, the gate chain and PIPELINE_REPLAY).
+# Kaufman efficiency ratio of the last 20 closed H1 bars: 1.0 = straight line, 0.0 = pure noise.
+H1_EFFICIENCY_LOOKBACK = 20
+MIN_H1_EFFICIENCY_RATIO = 0.25
+
+
+def compute_h1_structure_state(df_h1: Optional[pd.DataFrame], exclude_forming: bool = True) -> Dict[str, Any]:
+    """
+    Latest H1 break of structure (BOS) and trend efficiency, from closed bars only.
+
+    A swing high/low is confirmed 3 bars after it prints. `bos_direction` is the side of the last confirmed swing
+    that a bar closed through; `last_bull_bos_utc` / `last_bear_bos_utc` are the close times of the most recent
+    crossing on each side (used by the re-entry guard to require a *fresh* break after a loss).
+    """
+    out: Dict[str, Any] = {
+        "bos_direction": "NONE",
+        "last_bull_bos_utc": None,
+        "last_bear_bos_utc": None,
+        "efficiency_ratio": None,
+        "is_chop": False,
+    }
+    if df_h1 is None or len(df_h1) < H1_EFFICIENCY_LOOKBACK + 5:
+        return out
+    bars = df_h1.iloc[:-1] if exclude_forming else df_h1
+    h = bars["high"].to_numpy(dtype=float)
+    l = bars["low"].to_numpy(dtype=float)
+    c = bars["close"].to_numpy(dtype=float)
+    k = 3
+    sw_hi: Optional[float] = None
+    sw_lo: Optional[float] = None
+    bull_i: Optional[int] = None
+    bear_i: Optional[int] = None
+    for i in range(len(c)):
+        j = i - k
+        if j >= k:
+            if h[j] == h[j - k : i + 1].max():
+                sw_hi = h[j]
+            if l[j] == l[j - k : i + 1].min():
+                sw_lo = l[j]
+        if sw_hi is not None and c[i] > sw_hi:
+            out["bos_direction"] = "BULLISH"
+            if i == 0 or c[i - 1] <= sw_hi:
+                bull_i = i
+        elif sw_lo is not None and c[i] < sw_lo:
+            out["bos_direction"] = "BEARISH"
+            if i == 0 or c[i - 1] >= sw_lo:
+                bear_i = i
+
+    if "time" in bars.columns:
+        times = pd.to_datetime(bars["time"], utc=True)
+        one_h = pd.Timedelta(hours=1)
+        if bull_i is not None:
+            out["last_bull_bos_utc"] = (times.iloc[bull_i] + one_h).to_pydatetime().isoformat()
+        if bear_i is not None:
+            out["last_bear_bos_utc"] = (times.iloc[bear_i] + one_h).to_pydatetime().isoformat()
+
+    n = H1_EFFICIENCY_LOOKBACK
+    path = float(abs(c[-n:] - c[-n - 1 : -1]).sum())
+    er = float(abs(c[-1] - c[-n - 1]) / path) if path > 0 else 0.0
+    out["efficiency_ratio"] = round(er, 3)
+    out["is_chop"] = er < MIN_H1_EFFICIENCY_RATIO
+    return out
+
+
 def compute_htf_bias_consensus(
     df_h4: Optional[pd.DataFrame],
     df_h2: Optional[pd.DataFrame],
@@ -220,6 +291,8 @@ def compute_htf_bias_consensus(
     - BULLISH (ONLY_BUY) only if (H4, H2, H1) are all BULLISH OR (H4, H1 are BULLISH and H2 is NEUTRAL).
     - BEARISH (ONLY_SELL) only if (H4, H2, H1) are all BEARISH OR (H4, H1 are BEARISH and H2 is NEUTRAL).
     - Otherwise NEUTRAL (NEUTRAL_WAIT): no new entries allowed unless an explicit RANGE_EXTREME_FADE passes.
+    - A directional consensus is downgraded to NEUTRAL when the last H1 break of structure points the other way
+      (the trend just failed). Use `consensus_for_mode` to add the SWING chop filter.
     """
     r_h4 = _classify_single_tf_bias(df_h4, exclude_forming=exclude_forming)
     r_h2 = _classify_single_tf_bias(df_h2, exclude_forming=exclude_forming)
@@ -240,14 +313,38 @@ def compute_htf_bias_consensus(
         htf_bias = "NEUTRAL_WAIT"
         reason = f"No HTF consensus (H4={b4}, H2={b2}, H1={b1}); new entries blocked except range-fade."
 
+    trend_direction = consensus
+    structure = compute_h1_structure_state(df_h1, exclude_forming=exclude_forming)
+    if consensus != "NEUTRAL":
+        bos = structure["bos_direction"]
+        if bos != "NONE" and bos != consensus:
+            reason = (
+                f"H1 broke structure {bos} against the {consensus} trend "
+                f"(H4={b4}, H2={b2}, H1={b1}); new entries blocked."
+            )
+            consensus, htf_bias = "NEUTRAL", "NEUTRAL_WAIT"
+
     return {
         "symbol": symbol,
+        "trend_direction": trend_direction,
+        "h1_structure": structure,
         "consensus": consensus,
         "htf_bias": htf_bias,
         "per_tf": {"H4": b4, "H2": b2, "H1": b1},
         "details": {"H4": r_h4, "H2": r_h2, "H1": r_h1},
         "reason": reason,
     }
+
+
+def consensus_for_mode(htf_cons: Optional[Dict[str, Any]], mode: str) -> str:
+    """Tradeable HTF direction for a mode: the shared consensus, and NEUTRAL for SWING while H1 is choppy.
+
+    The chop veto is SWING-only: in the Dec 2026 200-day replay it reduced SWING losses, but only cost SCALP trades.
+    """
+    cons = htf_cons or {}
+    if (mode or "").upper() == "SWING" and (cons.get("h1_structure") or {}).get("is_chop"):
+        return "NEUTRAL"
+    return str(cons.get("consensus") or "NEUTRAL").upper()
 
 
 def check_liquidity_swipe_and_displacement(
@@ -306,17 +403,18 @@ def check_htf_counter_trend_gate(
     setup_archetype: str = "NONE",
     mode: str = "SCALP",
 ) -> Tuple[bool, str]:
-    """Deterministic BLOCK_HTF_COUNTER_TREND gate (allows RANGE_EXTREME_FADE, or SWING at 50% risk on NEUTRAL)."""
+    """Deterministic BLOCK_HTF_COUNTER_TREND gate.
+
+    Both modes need a directional H4/H1 consensus. NEUTRAL only admits an explicit RANGE_EXTREME_FADE. (SWING used
+    to be let through on NEUTRAL at half risk, which made the slower style the *less* filtered one.)
+    """
     bias = (htf_bias or "NEUTRAL_WAIT").upper()
     dir_u = (proposed_direction or "").upper()
     arch_u = (setup_archetype or "NONE").upper()
-    mode_u = (mode or "SCALP").upper()
 
     if bias in ("NEUTRAL_WAIT", "NEUTRAL"):
         if arch_u == "RANGE_EXTREME_FADE":
             return True, "ALLOWED_RANGE_EXTREME_FADE"
-        if mode_u == "SWING":
-            return True, "HTF_NEUTRAL_HALF"
         return False, f"BLOCK_HTF_COUNTER_TREND: {symbol} {dir_u} blocked — HTF bias is {bias}."
     if dir_u == "BUY" and bias not in ("ONLY_BUY", "BULLISH"):
         return False, f"BLOCK_HTF_COUNTER_TREND: {symbol} BUY blocked under {bias}."
@@ -352,6 +450,7 @@ def _extract_m15_structural_candidates(
     fractal_left: int = 3,
     fractal_right: int = 3,
     digits: int = 2,
+    tf_label: str = "M15",
 ) -> List[Dict[str, Any]]:
     """
     Extract confirmed (closed-candle) M15 structural target candidates:
@@ -465,6 +564,8 @@ def _extract_m15_structural_candidates(
     deduped: List[Dict[str, Any]] = []
     dedup_tol = max(0.10 * m15_atr, 10 ** (-digits))
     for cand in candidates:
+        if tf_label != "M15":
+            cand["source"] = str(cand["source"]).replace("M15_", f"{tf_label}_", 1)
         if not deduped or abs(cand["price"] - deduped[-1]["price"]) > dedup_tol:
             deduped.append(cand)
 
@@ -501,8 +602,11 @@ def compute_short_horizon_targets(
     - SELL: mirrored.
     - Hard cap on TP2 distance: min(M15_ATR14 * N, spec.max_tp_price_distance, 0.5 * ADR14).
     - SL: beyond M1/M15 invalidation swing buffered by 0.20 * M15 ATR + spread; min 1.2 * M15 ATR.
-      SWING additionally floors the stop at `swing_h1_atr_floor_mult` * H1 ATR(14) (when H1 bars exist) so
-      swing stops are not sized on M5/M15 noise where the broker spread alone eats a large share of 1R.
+    - SWING with H1 bars is sized on H1, not M15: the stop goes beyond the last confirmed H1 swing + 0.20 * H1 ATR,
+      never tighter than `swing_h1_atr_floor_mult` * H1 ATR nor wider than SWING_H1_ATR_SL_MAX_MULT * H1 ATR. TP1 is
+      the nearest H1/H4 swing that clears min R:R (else SWING_TP1_FALLBACK_R), TP2 the next one (else
+      SWING_TP2_FALLBACK_R), capped by 1.0 * ADR14 and the symbol cap. Position size shrinks with the wider stop,
+      so the money at risk does not change.
     - TP1 selection: "FIRST_VALID" (default) takes the nearest M15 structural candidate inside the hard cap that
       clears min_rr net of spread (micro-swings a few points away are skipped and listed in `tp1_skipped_levels`);
       "NEAREST" keeps the legacy nearest-swing behaviour.
@@ -612,6 +716,19 @@ def compute_short_horizon_targets(
             if abs(entry - candidate_sl) < min_sl_dist:
                 candidate_sl = (entry - min_sl_dist) if is_buy else (entry + min_sl_dist)
                 sl_source = f"SWING_H1_ATR_FLOOR_{float(swing_h1_atr_floor_mult):g}X"
+    use_h1_swing_geometry = mode_u == "SWING" and h1_atr > 0
+    if use_h1_swing_geometry:
+        search_tfs = ()
+        piv = swing_lows(h1_bars, left=3, right=3) if is_buy else swing_highs(h1_bars, left=3, right=3)
+        levels = [float(p) for p in piv.dropna().tolist() if (float(p) < entry if is_buy else float(p) > entry)]
+        if levels:
+            struct_dist = abs(entry - levels[-1]) + 0.20 * h1_atr + max(0.0, float(spread_price))
+            if struct_dist > min_sl_dist:
+                capped = min(struct_dist, max(min_sl_dist, SWING_H1_ATR_SL_MAX_MULT * h1_atr))
+                candidate_sl = (entry - capped) if is_buy else (entry + capped)
+                sl_source = f"H1_INVALIDATION_SWING ({round(levels[-1], digits)})" + (
+                    "" if capped >= struct_dist else f" capped {SWING_H1_ATR_SL_MAX_MULT:g}x H1 ATR"
+                )
 
     for src_label, src_df, l_bars, r_bars in search_tfs:
         if src_df is None or len(src_df) < 8:
@@ -650,13 +767,28 @@ def compute_short_horizon_targets(
         digits=digits,
     )
 
+    if use_h1_swing_geometry:
+        m15_candidates = _extract_m15_structural_candidates(
+            m15_bars=h1_bars, is_buy=is_buy, entry=entry, m15_atr=h1_atr, front_run=0.12 * h1_atr,
+            digits=digits, tf_label="H1",
+        )
+        if h4_bars is not None and len(h4_bars) >= 15:
+            m15_candidates += _extract_m15_structural_candidates(
+                m15_bars=h4_bars, is_buy=is_buy, entry=entry, m15_atr=h1_atr, front_run=0.12 * h1_atr,
+                digits=digits, tf_label="H4",
+            )
+            m15_candidates.sort(key=lambda c: c["distance"])
+
     # 5. Hard Cap Calculation: min(M15_ATR14 * N, spec.max_tp_price_distance, 0.5 * ADR14)
     caps_map: Dict[str, float] = {}
     atr_cap = float(max_atr_mult_n) * m15_atr
-    if atr_cap > 0:
+    if atr_cap > 0 and not use_h1_swing_geometry:
         caps_map[f"M15_ATR_x{max_atr_mult_n:g}"] = round(atr_cap, digits)
     if adr_14 > 0:
-        caps_map["ADR14_0.5X"] = round(0.5 * adr_14, digits)
+        if use_h1_swing_geometry:
+            caps_map["ADR14_1.0X"] = round(adr_14, digits)
+        else:
+            caps_map["ADR14_0.5X"] = round(0.5 * adr_14, digits)
     if spec:
         if getattr(spec, "max_tp_price_distance", 0.0) > 0:
             caps_map["SPEC_MAX_TP_DIST"] = round(float(spec.max_tp_price_distance), digits)
@@ -668,9 +800,9 @@ def compute_short_horizon_targets(
     was_clamped = False
 
     # Select TP1 and TP2 from confirmed M15 swings / EQH-EQL first (unfilled FVG edges as supplementary candidates)
-    eff_min_rr = float(min_rr) if min_rr is not None else (1.15 if mode_u == "SCALP" else 1.30)
+    eff_min_rr = float(min_rr) if min_rr is not None else get_min_tp1_rr(mode_u)
 
-    swing_only_cands = [c for c in m15_candidates if c["source"] != "M15_UNFILLED_FVG_EDGE"]
+    swing_only_cands = [c for c in m15_candidates if not c["source"].endswith("_UNFILLED_FVG_EDGE")]
     primary_cands = swing_only_cands if swing_only_cands else m15_candidates
 
     tp1_skipped_levels: List[float] = []
@@ -696,9 +828,26 @@ def compute_short_horizon_targets(
     else:
         tp2_cand = tp1_cand
 
+    if use_h1_swing_geometry and sl_dist > 0:
+        sp_ded = max(0.0, float(spread_price))
+        in_band = [
+            c for c in swing_only_cands
+            if eff_min_rr - 1e-4 <= (c["distance"] - sp_ded) / sl_dist
+            and c["distance"] <= min(SWING_TP1_MAX_R * sl_dist, hard_ceiling_dist)
+        ]
+        tp1_cand = in_band[0] if in_band else None
+        tp1_skipped_levels = [c["price"] for c in swing_only_cands if in_band and c["distance"] < in_band[0]["distance"]]
+        tp1_dist = tp1_cand["distance"] if tp1_cand else SWING_TP1_FALLBACK_R * sl_dist + sp_ded
+        beyond = [c for c in swing_only_cands if c["distance"] >= max(tp1_dist, SWING_TP1_MAX_R * sl_dist) + 0.25 * sl_dist]
+        tp2_cand = beyond[0] if beyond and beyond[0]["distance"] <= hard_ceiling_dist else None
+
     if tp1_cand is not None:
         tp1 = float(tp1_cand["price"])
         tp1_source = f"{tp1_cand['source']} @ {tp1_cand['raw_level']} (bar #{tp1_cand['bar_index']})"
+    elif use_h1_swing_geometry:
+        fb = SWING_TP1_FALLBACK_R * sl_dist + max(0.0, float(spread_price))
+        tp1 = (entry + fb) if is_buy else (entry - fb)
+        tp1_source = f"SWING_{SWING_TP1_FALLBACK_R:g}R_PROJECTION"
     else:
         # No overhead M15 swing exists (e.g., breakout into fresh ATH/ATL): use capped R projection
         default_tp1_dist = min(hard_ceiling_dist * 0.70, (1.40 if mode_u == "SWING" else 1.25) * sl_dist)
@@ -709,7 +858,7 @@ def compute_short_horizon_targets(
         tp2 = float(tp2_cand["price"])
         tp2_source = f"{tp2_cand['source']} @ {tp2_cand['raw_level']} (bar #{tp2_cand['bar_index']})"
     else:
-        default_tp2_dist = min(hard_ceiling_dist, (2.20 if mode_u == "SWING" else 1.90) * sl_dist)
+        default_tp2_dist = min(hard_ceiling_dist, (SWING_TP2_FALLBACK_R if use_h1_swing_geometry else 2.20 if mode_u == "SWING" else 1.90) * sl_dist)
         tp2 = (entry + default_tp2_dist) if is_buy else (entry - default_tp2_dist)
         tp2_source = "M15_CAPPED_EXTENSION_FALLBACK"
 
@@ -743,7 +892,7 @@ def compute_short_horizon_targets(
     tp2_rr = round((abs(tp2 - entry) - max(0.0, float(spread_price))) / sl_dist, 2) if sl_dist > 0 else 0.0
     valid_target = tp1_rr >= (eff_min_rr - 1e-4)
     rejection_reason = None if valid_target else (
-        f"NO_VALID_M15_TARGET: Nearest M15 TP1 ({round(tp1, digits)}) gives {tp1_rr:.2f}R < min_rr {eff_min_rr:.2f}R"
+        f"NO_VALID_{'H1' if use_h1_swing_geometry else 'M15'}_TARGET: Nearest TP1 ({round(tp1, digits)}) gives {tp1_rr:.2f}R < min_rr {eff_min_rr:.2f}R"
     )
 
     # 7. M15 Dealing Range % (0 = range low, 100 = range high)
@@ -762,7 +911,9 @@ def compute_short_horizon_targets(
     return {
         "valid_target": valid_target,
         "rejection_reason": rejection_reason,
-        "structure_tf": "M15",
+        "structure_tf": "H1" if use_h1_swing_geometry else "M15",
+        "mode": mode_u,
+        "direction": dir_u,
         "candidate_sl": r_sl,
         "sl_source": sl_source,
         "sl_mode": sl_mode_u,
