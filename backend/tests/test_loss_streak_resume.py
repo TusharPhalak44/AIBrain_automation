@@ -3,24 +3,19 @@ from datetime import timedelta
 from decimal import Decimal
 
 import pytest
-from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from backend.app.api.routes.settings import SettingsUpdateSchema, _apply_settings_update
 from backend.app.core.clock_sync import now_utc
-from backend.app.core.config import settings
 from backend.app.core.risk_governor import RiskGovernor
 from backend.app.db.models import AppSettings, RiskGovernorState, TradeLedger
-from backend.app.db.session import init_db
 
 PIDS = range(885001, 885020)
 
 
 @pytest.fixture
-def db():
-    eng = create_engine(settings.mysql_database_uri)
-    init_db(bind_engine=eng)
-    s = sessionmaker(bind=eng)()
+def db(test_engine):
+    s = sessionmaker(bind=test_engine)()
     st = s.query(AppSettings).filter_by(id=1).first()
     saved = (st.execution_mode, st.kill_switch_max_consecutive_losses, st.active_account_type)
     hidden = [t.id for t in s.query(TradeLedger).filter_by(account_type="DEMO", status="CLOSED")]
@@ -38,7 +33,6 @@ def db():
     st.execution_mode, st.kill_switch_max_consecutive_losses, st.active_account_type = saved
     s.commit()
     s.close()
-    eng.dispose()
 
 
 def _losses(db, first_pid, count, last_closed):

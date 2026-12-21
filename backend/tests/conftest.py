@@ -1,27 +1,44 @@
 """Pytest Configuration and Isolated Test Database Fixtures."""
 
 import os
+import re
 import pytest
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
+from sqlalchemy.engine import Engine
 from sqlalchemy.orm import sessionmaker
 from backend.app.core.config import settings
-from backend.app.db.base import Base
-from backend.app.db.session import auto_bootstrap_database, init_db
 
-TEST_DB_NAME = "xm_trading_v2_test"
+# TEST_DB_SUFFIX lets parallel shards use their own xm_trading_v2_test_* databases
+TEST_DB_NAME = "xm_trading_v2_test" + os.environ.get("TEST_DB_SUFFIX", "")
+assert re.fullmatch(r"xm_trading_v2_test(_\w+)?", TEST_DB_NAME), f"Unsafe TEST_DB_NAME={TEST_DB_NAME!r}"
+
+# Must run before db.session is imported: it binds its engine to settings.mysql_database_uri at import time,
+# and a test that builds its own engine from that URI would otherwise write to the live database.
+settings.MYSQL_DATABASE = TEST_DB_NAME
+
+
+@event.listens_for(Engine, "do_connect")
+def _refuse_live_database(dialect, conn_rec, cargs, cparams):
+    """Abort any MySQL connection opened during pytest that names a database other than the test one."""
+    name = cparams.get("database") or cparams.get("db")
+    if dialect.name in ("mysql", "mariadb") and name and name != TEST_DB_NAME:
+        raise RuntimeError(f"SAFETY ABORT: a test tried to connect to {name!r} instead of {TEST_DB_NAME!r}.")
+
+
+from backend.app.db.base import Base  # noqa: E402
+from backend.app.db.session import auto_bootstrap_database, init_db  # noqa: E402
 
 
 def _assert_isolated_test_db(engine) -> None:
     """Hard safety lock: pytest MUST NEVER run against live xm_trading_v2."""
-    assert TEST_DB_NAME == "xm_trading_v2_test", f"Unsafe TEST_DB_NAME={TEST_DB_NAME!r}"
     url_db = str(getattr(engine.url, "database", "") or "")
-    assert url_db == "xm_trading_v2_test", (
-        f"SAFETY ABORT: pytest engine database is {url_db!r}, expected 'xm_trading_v2_test'."
+    assert url_db == TEST_DB_NAME, (
+        f"SAFETY ABORT: pytest engine database is {url_db!r}, expected {TEST_DB_NAME!r}."
     )
     with engine.connect() as conn:
         active_db = str(conn.execute(text("SELECT DATABASE()")).scalar() or "")
-    assert active_db == "xm_trading_v2_test", (
-        f"SAFETY ABORT: MySQL SELECT DATABASE() returned {active_db!r}, expected 'xm_trading_v2_test'."
+    assert active_db == TEST_DB_NAME, (
+        f"SAFETY ABORT: MySQL SELECT DATABASE() returned {active_db!r}, expected {TEST_DB_NAME!r}."
     )
 
 
@@ -41,13 +58,12 @@ def test_engine():
     """Ensure isolated test database exists, bind SessionLocal to it, and create all tables."""
     import backend.app.db.session as db_session_mod
 
-    assert TEST_DB_NAME == "xm_trading_v2_test", "TEST_DB_NAME must strictly be xm_trading_v2_test"
     base_uri = str(settings.mysql_base_uri).rstrip("/")
     # Clean slate on xm_trading_v2_test even if a prior pytest run was interrupted mid-DDL
     admin_engine = create_engine(f"{base_uri}/", pool_pre_ping=True)
     with admin_engine.begin() as conn:
-        conn.execute(text("DROP DATABASE IF EXISTS `xm_trading_v2_test`;"))
-        conn.execute(text("CREATE DATABASE `xm_trading_v2_test` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"))
+        conn.execute(text(f"DROP DATABASE IF EXISTS `{TEST_DB_NAME}`;"))
+        conn.execute(text(f"CREATE DATABASE `{TEST_DB_NAME}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"))
     admin_engine.dispose()
 
     test_uri = f"{base_uri}/{TEST_DB_NAME}?charset=utf8mb4"
@@ -80,7 +96,7 @@ def db_session(test_engine):
         init_db(bind_engine=test_engine)
     session_factory = sessionmaker(bind=test_engine)
     session = session_factory()
-    assert str(getattr(session.get_bind().url, "database", "") or "") == "xm_trading_v2_test"
+    assert str(getattr(session.get_bind().url, "database", "") or "") == TEST_DB_NAME
     yield session
     session.close()
 
