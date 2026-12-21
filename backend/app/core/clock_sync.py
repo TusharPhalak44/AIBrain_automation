@@ -47,24 +47,9 @@ def compute_broker_offset_sec(tick_time_epoch: Optional[int] = None, system_utc_
     - Summer: GMT+3 (10800 sec)
     """
     if tick_time_epoch is None:
-        try:
-            from backend.app.mt5_bridge.mt5_actor import mt5_actor
-
-            def _read_tick_epoch():
-                import MetaTrader5 as mt5
-                if mt5.terminal_info():
-                    for s in ["EURUSD#", "EURUSD", "GOLD#", "GOLD", "OILCash#", "OILCash", "BTCUSD#"]:
-                        t = mt5.symbol_info_tick(s)
-                        if t and t.time:
-                            return t.time
-                return None
-
-            tick_time_epoch = mt5_actor.execute_sync(_read_tick_epoch)
-        except Exception:
-            pass
-
-    if tick_time_epoch is None:
-        return settings.BROKER_TZ_OFFSET_SEC
+        # A stale tick (FX/metals on a weekend) would give a bogus offset and shift deal close times,
+        # so live reads go through the single validated source.
+        return get_bar_time_offset_sec()
 
     if system_utc_epoch is None:
         system_utc_epoch = int(now_utc().timestamp())

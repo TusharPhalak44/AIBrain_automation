@@ -161,10 +161,19 @@ class WatchdogService:
         if not records:
             return 0
 
+        def _spooled_time(raw: Any) -> datetime:
+            """Broker close time carried by the spooled deal (never the replay time, unless it is missing)."""
+            try:
+                dt = raw if isinstance(raw, datetime) else datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+                return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+            except (TypeError, ValueError):
+                return now_utc()
+
         replayed_count = 0
         try:
             for item in records:
                 deal = item.get("deal", {})
+                closed_at = _spooled_time(deal.get("closed_at_utc") or item.get("spooled_at_utc"))
                 pos_id = deal.get("position_id")
                 if not pos_id:
                     continue
@@ -179,7 +188,7 @@ class WatchdogService:
                     existing.swap = deal.get("swap", 0.0)
                     existing.net_pnl = deal.get("net_pnl", 0.0)
                     existing.exit_reason = deal.get("exit_reason", "MANUAL_MOBILE")
-                    existing.closed_at_utc = now_utc()
+                    existing.closed_at_utc = closed_at
                 else:
                     new_trade = TradeLedger(
                         account_type=deal.get("account_type", "DEMO"),
@@ -202,8 +211,8 @@ class WatchdogService:
                         swap=deal.get("swap", 0.0),
                         net_pnl=deal.get("net_pnl", 0.0),
                         exit_reason=deal.get("exit_reason", "MANUAL_MOBILE"),
-                        opened_at_utc=now_utc(),
-                        closed_at_utc=now_utc(),
+                        opened_at_utc=_spooled_time(deal.get("opened_at_utc")) if deal.get("opened_at_utc") else closed_at,
+                        closed_at_utc=closed_at,
                     )
                     session.add(new_trade)
                 replayed_count += 1
