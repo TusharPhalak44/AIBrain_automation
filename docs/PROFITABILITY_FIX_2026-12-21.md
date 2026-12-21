@@ -102,7 +102,7 @@ Reading it: scalps lose less mainly because there are fewer of them; the result 
 
 ## Tests
 
-- Before: 419 passed, 1 expected failure. After: 437 passed, 0 failed (full suite). Seven more tests, including a full scan that arms a plan in each mode, were added after that run and pass on their own.
+- Before: 419 passed, 1 expected failure. After: 441 passed, 0 failed (full suite on the final backend code). The new tests include a full scan that arms a plan in each mode.
 - One older test (`test_v4_phase1_ssot.py`, plan dispatch) fails if it runs straight after `test_short_swing_and_pnl_reset.py`, because that file leaves an open GOLD# row in the test database. It passes in the normal order.
 - Front end: type check and `npm --prefix frontend run build` succeed. The risk screen fix was not click-tested in a browser.
 - On the last 14 days of bars for 7 pairs, scans with a tradeable setup split 537 SCALP / 562 SWING.
