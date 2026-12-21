@@ -31,3 +31,45 @@ def test_pytest_cannot_connect_to_the_live_database(test_engine):
     live = create_engine(f"{settings.mysql_base_uri.rstrip('/')}/xm_trading_v2")
     with pytest.raises(RuntimeError, match="SAFETY ABORT"):
         live.connect()
+
+
+def test_new_equity_peak_is_saved_without_holding_a_row_lock(test_engine, db_session):
+    cfg = RiskGovernorConfig.from_settings(db_session.query(AppSettings).filter_by(id=1).first())
+    now, gov = now_utc(), RiskGovernor()
+    db_session.query(RiskGovernorState).filter_by(account_type="DEMO").delete()
+    db_session.commit()
+    gov._get_or_create_state(db_session, "DEMO", 1000.0, cfg, now)
+    db_session.commit()
+
+    # The first session stays open, as a scan does while it waits for Gemini
+    assert float(gov._get_or_create_state(db_session, "DEMO", 1010.0, cfg, now).peak_equity) == 1010.0
+    other = sessionmaker(bind=test_engine)()
+    try:
+        other.connection().exec_driver_sql("SET innodb_lock_wait_timeout=1")
+        row = other.query(RiskGovernorState).filter_by(account_type="DEMO").one()
+        assert float(row.peak_equity) == 1010.0  # visible elsewhere although the first session never committed
+        row.pause_reason = "x"
+        other.commit()  # raised error 1205 before the fix
+    finally:
+        other.close()
+        db_session.rollback()
+
+
+def test_busy_baseline_row_never_blocks_the_check(test_engine, db_session):
+    cfg = RiskGovernorConfig.from_settings(db_session.query(AppSettings).filter_by(id=1).first())
+    now, gov = now_utc(), RiskGovernor()
+    db_session.query(RiskGovernorState).filter_by(account_type="DEMO").delete()
+    db_session.commit()
+    gov._get_or_create_state(db_session, "DEMO", 1000.0, cfg, now)
+    db_session.commit()
+    holder = sessionmaker(bind=test_engine)()
+    try:
+        holder.query(RiskGovernorState).filter_by(account_type="DEMO").with_for_update().one()
+        start = datetime.now()
+        state = gov._get_or_create_state(db_session, "DEMO", 1020.0, cfg, now)
+        assert (datetime.now() - start).total_seconds() < 5
+        assert float(state.peak_equity) == 1020.0
+    finally:
+        holder.rollback()
+        holder.close()
+        db_session.rollback()

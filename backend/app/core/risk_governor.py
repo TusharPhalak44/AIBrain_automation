@@ -31,7 +31,9 @@ import json
 import logging
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 import pandas as pd
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import set_committed_value
 
 from backend.app.ai_brain.portfolio_risk import (
     check_portfolio_overlap,
@@ -326,37 +328,86 @@ class RiskGovernor:
             db.flush()
             return state
 
-        changed = False
+        changes = self._baseline_changes(state, current_equity, daily_anchor, weekly_anchor, now)
+        if changes:
+            changes = self._persist_baselines(db, acc, current_equity, daily_anchor, weekly_anchor, now) or changes
+            for name, value in changes.items():
+                set_committed_value(state, name, value)
+        return state
+
+    @staticmethod
+    def _baseline_changes(
+        state: RiskGovernorState,
+        current_equity: float,
+        daily_anchor: datetime,
+        weekly_anchor: datetime,
+        now: datetime,
+    ) -> Dict[str, Any]:
+        """Baseline/anchor/peak values that `current_equity` at `now` would change on `state`."""
+        changes: Dict[str, Any] = {}
+        equity = Decimal(str(round(current_equity, 2)))
         cur_daily_anchor = _as_utc(state.daily_anchor_utc)
         if cur_daily_anchor is None or cur_daily_anchor < daily_anchor:
-            state.daily_anchor_utc = daily_anchor
+            changes["daily_anchor_utc"] = daily_anchor
             if current_equity > 0:
-                state.daily_baseline_equity = Decimal(str(round(current_equity, 2)))
+                changes["daily_baseline_equity"] = equity
             # Clear previous day's daily halt when new broker day begins
             if state.daily_halt_until_utc is not None and _as_utc(state.daily_halt_until_utc) <= now:
-                state.daily_halt_until_utc = None
-            changed = True
+                changes["daily_halt_until_utc"] = None
         elif float(state.daily_baseline_equity or 0.0) <= 0 and current_equity > 0:
-            state.daily_baseline_equity = Decimal(str(round(current_equity, 2)))
-            changed = True
+            changes["daily_baseline_equity"] = equity
 
         cur_weekly_anchor = _as_utc(state.weekly_anchor_utc)
         if cur_weekly_anchor is None or cur_weekly_anchor < weekly_anchor:
-            state.weekly_anchor_utc = weekly_anchor
+            changes["weekly_anchor_utc"] = weekly_anchor
             if current_equity > 0:
-                state.weekly_baseline_equity = Decimal(str(round(current_equity, 2)))
-            changed = True
+                changes["weekly_baseline_equity"] = equity
         elif float(state.weekly_baseline_equity or 0.0) <= 0 and current_equity > 0:
-            state.weekly_baseline_equity = Decimal(str(round(current_equity, 2)))
-            changed = True
+            changes["weekly_baseline_equity"] = equity
 
         if current_equity > float(state.peak_equity or 0.0):
-            state.peak_equity = Decimal(str(round(current_equity, 2)))
-            changed = True
+            changes["peak_equity"] = equity
+        return changes
 
-        if changed:
-            db.flush()
-        return state
+    def _persist_baselines(
+        self,
+        db: Session,
+        account_type: str,
+        current_equity: float,
+        daily_anchor: datetime,
+        weekly_anchor: datetime,
+        now: datetime,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Write baseline changes in their own short transaction and return the stored values.
+
+        The caller's session may stay open across awaits (MT5, Gemini). A row lock held there made the next
+        synchronous check wait 50 s and froze the whole event loop, stop management included. NOWAIT keeps this
+        write from ever blocking; if the row is busy, the next check (about 1 s later) writes it.
+        """
+        fields = (
+            "daily_anchor_utc", "daily_baseline_equity", "daily_halt_until_utc",
+            "weekly_anchor_utc", "weekly_baseline_equity", "peak_equity",
+        )
+        with Session(bind=db.get_bind()) as own:
+            try:
+                row = (
+                    own.query(RiskGovernorState)
+                    .filter_by(account_type=account_type)
+                    .with_for_update(nowait=True)
+                    .first()
+                )
+                if row is None:
+                    return None
+                for name, value in self._baseline_changes(row, current_equity, daily_anchor, weekly_anchor, now).items():
+                    setattr(row, name, value)
+                stored = {name: getattr(row, name) for name in fields}
+                own.commit()
+                return stored
+            except OperationalError as e:
+                own.rollback()
+                logger.debug(f"[RISK GOVERNOR] Baseline row busy, retrying on the next check: {e.orig}")
+                return None
 
     def sync_baselines(
         self,
