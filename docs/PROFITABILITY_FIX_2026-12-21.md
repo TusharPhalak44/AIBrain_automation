@@ -45,6 +45,7 @@ On the last 14 days of bars the split is now 537 scalp / 562 swing. Each scan wo
 | "Keeping existing plan" still armed a second plan | It keeps the existing one |
 | Lessons block crashed on an undefined name and was silently dropped | Works |
 | Backtests raised live rule trigger counts, saw more history than live, and rejected every GBPJPY# trade because yen notional was read as dollars | All three fixed; cooldown and re-entry guard added to the replay |
+| Risk screen: the 8-second refresh undid unsaved pair toggles and spread caps, and Save wrote all 14 pairs, so a failed load could switch every pair on | Edits are kept until saved, and only edited pairs are sent |
 
 R:R minimums were already in one place (`risk_engine.py`: blended 1.20 scalp, 1.50 swing); only a stale comment still said 1.65.
 
@@ -52,7 +53,7 @@ Also added: the re-entry guard (`reentry_guard.py`). After a loss, the same pair
 
 Left alone on purpose: the exit ladder (alternatives tested the same), risk %, lot caps, drawdown limits and the kill switch.
 
-Checked and found correct: settings and pair forms save and load the same fields; per-trade risk is the lower of the pair and account setting; the one-position lock treats `BTCUSD` and `BTCUSD#` as the same pair (the old failing test was wrong, not the lock).
+Checked and found correct: the settings form saves and loads the same fields; per-trade risk is the lower of the pair and account setting; the one-position lock treats `BTCUSD` and `BTCUSD#` as the same pair (the old failing test was wrong, not the lock).
 
 ## Data cleared
 
@@ -103,5 +104,5 @@ Reading it: scalps lose less mainly because there are fewer of them; the result 
 
 - Before: 419 passed, 1 expected failure. After: 437 passed, 0 failed (full suite). Seven more tests, including a full scan that arms a plan in each mode, were added after that run and pass on their own.
 - One older test (`test_v4_phase1_ssot.py`, plan dispatch) fails if it runs straight after `test_short_swing_and_pnl_reset.py`, because that file leaves an open GOLD# row in the test database. It passes in the normal order.
-- Front end: `npm --prefix frontend run build` succeeds.
+- Front end: type check and `npm --prefix frontend run build` succeed. The risk screen fix was not click-tested in a browser.
 - On the last 14 days of bars for 7 pairs, scans with a tradeable setup split 537 SCALP / 562 SWING.
