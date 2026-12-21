@@ -271,6 +271,37 @@ def simulate_position_manager_bar_step(
     return step_res.to_legacy_dict()
 
 
+LIVE_BAR_WINDOW = 150  # bars per timeframe the live MarketPacket fetches; replays must not see more history
+
+
+def _reentry_block(
+    trades: List[Dict[str, Any]],
+    signal: Dict[str, Any],
+    trade_mode: str,
+    h1_structure: Optional[Dict[str, Any]],
+    now: datetime,
+) -> Optional[str]:
+    """Gate name that blocks a new entry given the replay's own closed trades, else None (30 min / 4 h cooldown + guard)."""
+    if not trades:
+        return None
+    from backend.app.ai_brain.reentry_guard import evaluate_reentry
+
+    recent: Dict[str, List[Dict[str, Any]]] = {}
+    for tr in trades[-20:]:
+        recent.setdefault(str(tr["entry_time"]), []).append(tr)  # partials of one position share an entry time
+    last = trades[-1]
+    cooldown_min = 30 if str(signal.get("mode", trade_mode)).upper() == "SCALP" else 240
+    if last["exit_reason"] == "SL_HIT" and now - _to_utc_datetime(last["exit_time"]) < timedelta(minutes=cooldown_min):
+        return "COOLDOWN"
+    losses = [
+        (legs[-1]["direction"], _to_utc_datetime(legs[-1]["exit_time"]))
+        for legs in recent.values()
+        if sum(float(t["net_pnl"]) for t in legs) < 0
+    ]
+    ok, _ = evaluate_reentry(losses, str(signal["signal"]), h1_structure, now)
+    return None if ok else "REENTRY_GUARD"
+
+
 class StrategyBacktester:
     """Unified Strategy Sandbox & Live Pipeline Replay Backtesting Engine."""
 
@@ -371,8 +402,9 @@ class StrategyBacktester:
             return None
         minutes = _TF_MINUTES.get(tf_name.upper())
         if minutes is None:
-            return tf_df[tf_df["time"] <= decision_ts]
-        return tf_df[tf_df["time"] + pd.Timedelta(minutes=minutes) <= decision_ts]
+            return tf_df[tf_df["time"] <= decision_ts].tail(LIVE_BAR_WINDOW)
+        n_closed = int(tf_df["time"].searchsorted(decision_ts - pd.Timedelta(minutes=minutes), side="right"))
+        return tf_df.iloc[max(0, n_closed - LIVE_BAR_WINDOW) : n_closed]
 
     def _evaluate_live_pipeline_gates(
         self,
@@ -483,6 +515,7 @@ class StrategyBacktester:
         from backend.app.ai_brain.swing_structure_engine import (
             compute_htf_bias_consensus,
             compute_short_horizon_targets,
+            consensus_for_mode,
         )
 
         # cutoff_ts is the DECISION time (close of the primary bar). Only fully closed bars are visible.
@@ -506,12 +539,13 @@ class StrategyBacktester:
             exclude_forming=False,
             symbol=symbol,
         )
-        htf_consensus = cons["consensus"]
-        htf_bias = cons["htf_bias"]
+        htf_consensus = consensus_for_mode(cons, mode)
+        htf_bias = cons["htf_bias"] if htf_consensus != "NEUTRAL" else "NEUTRAL_WAIT"
 
         meta = {
             "htf_consensus": htf_consensus,
             "htf_bias": htf_bias,
+            "h1_structure": cons.get("h1_structure"),
             "m15_atr_14": 0.0,
             "adr_used_pct": 0.0,
             "dealing_range_pct": 50.0,
@@ -685,6 +719,7 @@ class StrategyBacktester:
         date_to: Optional[str] = None,
         sl_mode: str = "M15_STRUCTURE",
         exit_profile: Optional[Any] = None,
+        initial_equity: float = 100.0,
     ) -> Dict[str, Any]:
         """Execute deterministic zero look-ahead bar-by-bar backtest."""
         c_mode = (combine_mode or "STRATEGY_ONLY").upper()
@@ -772,6 +807,7 @@ class StrategyBacktester:
             "htf_lock": True,
             "friday_gap": True,
             "learned_rules": True,
+            "reentry_guard": True,
             "sl_mode": (sl_mode or "M15_STRUCTURE").upper(),
             **(gate_config or {}),
         }
@@ -783,7 +819,7 @@ class StrategyBacktester:
         max_spread_pts = int(g_cfg.get("max_spread_points") or (core_spec.max_spread_points if core_spec else max(40, spec.default_spread_pts * 2)))
 
         # Simulation state
-        account_equity = 100.0
+        account_equity = float(initial_equity)
         peak_equity = account_equity
         max_drawdown_pct = 0.0
 
@@ -1158,7 +1194,8 @@ class StrategyBacktester:
                             if calc_lots < spec.volume_min:
                                 calc_lots = spec.volume_min
                                 ok_lots = True
-                            notional = calc_lots * spec.contract_size * entry_exec_price
+                            # USD notional via tick value, so JPY-quoted pairs are not treated as ~150x too large
+                            notional = calc_lots * (entry_exec_price / spec.tick_size) * spec.tick_value
                             required_margin = notional / eff_leverage
                             margin_ok, _ = risk_engine.check_margin_ceiling(
                                 equity=max(account_equity, 1.0),
@@ -1320,6 +1357,13 @@ class StrategyBacktester:
                                     cand_sig = pipe_sig
                                 else:
                                     gate_rejections["STRATEGY_FILTER_VETO"] = gate_rejections.get("STRATEGY_FILTER_VETO", 0) + 1
+
+                    # Post-exit cooldown + re-entry guard, same rules as the live gate chain
+                    if cand_sig is not None and c_mode != "STRATEGY_ONLY" and g_cfg.get("reentry_guard", True):
+                        re_gate = _reentry_block(trades, cand_sig, trade_mode, cand_meta.get("h1_structure"), bar_time_dt)
+                        if re_gate:
+                            gate_rejections[re_gate] = gate_rejections.get(re_gate, 0) + 1
+                            cand_sig = None
 
                     # Optional Gemini Replay Gate (OFF by default)
                     if cand_sig is not None and use_gemini_replay:
