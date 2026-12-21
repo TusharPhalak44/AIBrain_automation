@@ -101,6 +101,28 @@ Reading it: scalps lose less mainly because there are fewer of them; the result 
 - Backend restarted on commit `13045d5` with no open trades; the broker reports the account as demo.
 - First 24 minutes in `AUTO` (10:08-10:32 IST): no errors, no re-halt, no new plans or trades. Both modes were scanned; the mode was recomputed from live bars because the log does not name it. One full AI decision, an AUDUSD# SWING WAIT for lack of trend.
 
+## First trade and follow-up fixes (21 Dec, evening)
+
+Trade #125, BTCUSD# SCALP SELL, 0.02 lots, entry 45866.65. Broker deals: 0.01 closed at 45499.85 (+$3.67), 0.01 at 45557.05 (+$3.10). Total +$6.77, about 1.39R.
+
+- **The bot froze while this trade was winning.** Between 13:44 and 14:22 IST a new equity peak left the risk-state row locked while a scan waited for Gemini, and each following check blocked everything for up to 50 s. The chart EA lost the Python heartbeat, went to its emergency mode, took the half close and trailed the stop to 45555.88. So the EA, not `position_manager.py`, managed this exit. Fixed: baselines are saved in their own short transaction that never waits.
+- The ledger now follows the broker's stop, including stops moved by the EA.
+- Current-epoch lists leave out cancelled rows opened before the baseline.
+- BRENTCash# is not scanned by hand and has no radar card.
+- The AI setup prompt was cut at 3500 characters and lost its parameter list. It is now sent whole (limit 5000).
+
+**Correction: a test of mine ran on the live database.** `test_loss_streak_resume.py` ran there four times on 21 Dec, about 09:57-10:07 IST, in `HALTED` with no open trades. It:
+
+- added and removed 56 fake trades, which is why ledger ids jump from 68 to 125;
+- deleted the DEMO risk-state row, so the peak equity restarted at 1613.76 instead of 1678.34. Restored to 1678.34 the same evening (it read 1620.53);
+- left eight false KILL_SWITCH rows in `system_health_events`, ids 4425-4432 (not removed).
+
+Earlier ledger rows and settings match the backup taken before the work. Pytest now refuses any database other than `xm_trading_v2_test*`.
+
+**Guidance rules switched off** (`operator_rules.active` 1 -> 0): 9, 10, 14, 15. Their only backtest (runs 11, 10, 6, 5, all marked LEGACY_SESSION_BUG) had 0 trades. Old rows are in `backups/repair_2026-12-21.json`. To undo: `UPDATE operator_rules SET active=1 WHERE id IN (9,10,14,15);`. "Activate all confirmed" in the UI also turns them back on, and "Delete inactive" deletes them.
+
+Still active although the text says "0t": 11 and 12 (a handful of trades), 13 (93 out-of-sample trades, -0.42R), 16 (27, -0.40R), 17 (243, -0.29R). Rule 18 shows run 3's numbers, which belong to session_breakout_v1, but it is scoped to liquidity_sweep_fvg_v1 (run 2: 222 trades, -0.47R). Both setups lost, so the rules point the right way with the wrong text. These rules steer AI research only, not live trades.
+
 ## Remaining risks
 
 1. **No proven edge.** Gemini's choice of trades is not in the replay, so only live demo results can show whether it adds anything.
@@ -108,7 +130,7 @@ Reading it: scalps lose less mainly because there are fewer of them; the result 
 
 ## Tests
 
-- Before: 419 passed, 1 expected failure. After: 444 passed, 0 failed (full suite, including the resume fix). The new tests include a full scan that arms a plan in each mode.
+- Before: 419 passed, 1 expected failure. After: 454 passed, 0 failed (full suite in four parallel parts, each with its own test database via `TEST_DB_SUFFIX`). The new tests include a full scan that arms a plan in each mode.
 - One older test (`test_v4_phase1_ssot.py`, plan dispatch) fails if it runs straight after `test_short_swing_and_pnl_reset.py`, because that file leaves an open GOLD# row in the test database. It passes in the normal order.
 - Front end: type check and `npm --prefix frontend run build` succeed. The risk screen fix was not click-tested in a browser.
 - On the last 14 days of bars for 7 pairs, scans with a tradeable setup split 537 SCALP / 562 SWING.
