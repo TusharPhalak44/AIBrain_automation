@@ -11,7 +11,7 @@ from backend.app.core.instruments import resolve_mt5_symbol, get_symbol_spec, fo
 from backend.app.core.risk_engine import risk_engine
 from backend.app.core.risk_governor import risk_governor
 from backend.app.db.models import TradeLedger, AppSettings, MT5AccountProfile
-from backend.app.db.epoch_utils import compute_epoch_kpis, get_pnl_reset_timestamp
+from backend.app.db.epoch_utils import compute_epoch_kpis, epoch_trade_filter, get_pnl_reset_timestamp
 from backend.app.db.session import get_db
 from backend.app.mt5_bridge.connector import mt5_connector
 from backend.app.mt5_bridge.mt5_actor import mt5_actor, PriorityLevel
@@ -295,13 +295,7 @@ def get_trade_history(
     if scope.lower() != "all_time":
         reset_ts = get_pnl_reset_timestamp(db)
         if reset_ts is not None:
-            query = query.filter(
-                (TradeLedger.status != "CLOSED")
-                | (
-                    TradeLedger.closed_at_utc.isnot(None)
-                    & (TradeLedger.closed_at_utc >= reset_ts)
-                )
-            )
+            query = query.filter(epoch_trade_filter(reset_ts))
     trades = query.order_by(TradeLedger.opened_at_utc.desc()).limit(limit * 3 if strategy_id is not None else limit).all()
     if strategy_id is not None:
         filtered = []

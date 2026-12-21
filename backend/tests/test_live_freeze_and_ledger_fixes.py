@@ -112,3 +112,17 @@ def test_ledger_follows_a_stop_moved_by_the_ea(db_session, monkeypatch):
 @pytest.mark.parametrize("comment,expected", [("[sl 45555.88]", 45555.88), ("[tp 45427.32]", None), ("", None)])
 def test_parse_broker_stop(comment, expected):
     assert dr.parse_broker_stop(comment) == expected
+
+
+def test_current_epoch_leaves_out_old_cancelled_rows(db_session):
+    reset = datetime(2026, 12, 21, 3, 31, tzinfo=timezone.utc)
+    old, new = reset - timedelta(days=5), reset + timedelta(hours=1)
+    db_session.add_all([
+        _trade(886011, "CANCELLED", old), _trade(886012, "CANCELLED", new), _trade(886013, "OPEN", old),
+        _trade(886014, "CLOSED", old, new), _trade(886015, "CLOSED", old, old),
+    ])
+    db_session.commit()
+    q = db_session.query(TradeLedger).filter(TradeLedger.position_id.between(886011, 886015))
+    assert {t.position_id for t in q.filter(epoch_trade_filter(reset))} == {886012, 886013, 886014}
+    q.delete(synchronize_session=False)
+    db_session.commit()

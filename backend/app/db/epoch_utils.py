@@ -49,6 +49,14 @@ def get_pnl_baseline_equity(db: Session) -> float:
         return 0.0
 
 
+def epoch_trade_filter(reset_ts: datetime):
+    """Rows of the current epoch: still-active trades, trades closed in it, and other rows opened in it."""
+    active = TradeLedger.status.in_(["OPEN", "PARTIAL_TP1", "PENDING", "PLANNED", "SUBMITTING"])
+    closed_in_epoch = (TradeLedger.status == "CLOSED") & (TradeLedger.closed_at_utc >= reset_ts)
+    opened_in_epoch = (TradeLedger.status != "CLOSED") & (TradeLedger.opened_at_utc >= reset_ts)
+    return active | closed_in_epoch | opened_in_epoch
+
+
 def filter_closed_trades_by_epoch(
     db: Session,
     account_type: Optional[str] = None,

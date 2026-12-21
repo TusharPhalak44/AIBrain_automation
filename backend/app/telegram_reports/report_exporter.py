@@ -60,7 +60,7 @@ class ReportExporter:
         scope: str = "current",
     ) -> List[TradeLedger]:
         """Fetch trades from TradeLedger, scoped to active epoch by default or scope=all_time."""
-        from backend.app.db.epoch_utils import get_pnl_reset_timestamp
+        from backend.app.db.epoch_utils import epoch_trade_filter, get_pnl_reset_timestamp
 
         def _run_query(db_sess):
             query = db_sess.query(TradeLedger)
@@ -69,13 +69,7 @@ class ReportExporter:
             if scope.lower() != "all_time":
                 reset_ts = get_pnl_reset_timestamp(db_sess)
                 if reset_ts is not None:
-                    query = query.filter(
-                        (TradeLedger.status != "CLOSED")
-                        | (
-                            TradeLedger.closed_at_utc.isnot(None)
-                            & (TradeLedger.closed_at_utc >= reset_ts)
-                        )
-                    )
+                    query = query.filter(epoch_trade_filter(reset_ts))
             return query.order_by(TradeLedger.opened_at_utc.desc()).all()
 
         if session is not None:
