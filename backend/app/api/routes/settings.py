@@ -205,6 +205,10 @@ def _apply_settings_update(payload: SettingsUpdateSchema, db: Session) -> AppSet
                 status_code=400,
                 detail=f"Invalid execution_mode '{mode_u}'. Must be AUTO, COPILOT, MONITOR, or HALTED.",
             )
+        if st.execution_mode == "HALTED" and mode_u != "HALTED":
+            from backend.app.core.risk_governor import risk_governor
+
+            risk_governor.record_operator_resume(db)
         st.execution_mode = mode_u
     if payload.gemini_live_model is not None and payload.gemini_live_model.strip():
         st.gemini_live_model = payload.gemini_live_model.strip()

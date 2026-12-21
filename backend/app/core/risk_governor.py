@@ -461,6 +461,10 @@ class RiskGovernor:
             .limit(max(10, cfg.max_consecutive_losses + 2))
             .all()
         )
+        # Losses closed before the operator last resumed from HALTED were already acted on
+        streak_reset = _as_utc(state.loss_streak_reset_at_utc)
+        if streak_reset is not None:
+            recent_closed = [tr for tr in recent_closed if (_as_utc(tr.closed_at_utc) or streak_reset) > streak_reset]
         consec_losses = 0
         latest_loss_time: Optional[datetime] = None
         for tr in recent_closed:
@@ -1022,6 +1026,33 @@ class RiskGovernor:
         logger.critical(f"[RISK GOVERNOR KILL SWITCH] Auto-transitioned execution_mode -> HALTED: {tripped_reason}")
         return {"tripped": True, "type": tripped_type, "reason": tripped_reason}
 
+    def record_operator_resume(
+        self, db: Session, account_type: Optional[str] = None, now_dt: Optional[datetime] = None
+    ) -> None:
+        """
+        Operator left HALTED: count only losses closed from now on toward the losing-streak stop.
+
+        A pause the old streak already earned still runs its full length. Drawdown locks are untouched.
+        """
+        now = _as_utc(now_dt) or now_utc()
+        st = db.query(AppSettings).filter_by(id=1).first()
+        cfg = RiskGovernorConfig.from_settings(st)
+        acc = (account_type or (st.active_account_type if st else "DEMO") or "DEMO").upper()
+        snap = account_state_service.get_account_state(db=db, account_type=acc, now_dt=now)
+        eq_ok, _ = self.assess_equity_reliability(db, snap)
+        state = self._get_or_create_state(db, acc, float(snap.equity or 0.0) if eq_ok else 0.0, cfg, now)
+        metrics = self._compute_drawdown_metrics(db, acc, snap, state, cfg, now)
+        latest_loss = metrics.get("latest_loss_time_utc")
+        if cfg.max_consecutive_losses > 0 and metrics["consecutive_losses"] >= cfg.max_consecutive_losses and latest_loss:
+            earned = latest_loss + timedelta(hours=cfg.consecutive_loss_pause_hours)
+            current = _as_utc(state.pause_until_utc)
+            if earned > now and (current is None or earned > current):
+                state.pause_until_utc = earned
+                state.pause_reason = f"{metrics['consecutive_losses']} consecutive losses before operator resume."
+        state.loss_streak_reset_at_utc = now
+        db.commit()
+        logger.info(f"[RISK GOVERNOR] Operator resume on {acc}: losing-streak count restarts at {now.isoformat()}")
+
     def acknowledge_weekly_lock(self, db: Session, account_type: Optional[str] = None) -> Dict[str, Any]:
         """Explicit operator acknowledgement to clear weekly DD lock after Monday rollover."""
         st = db.query(AppSettings).filter_by(id=1).first()
@@ -1083,6 +1114,7 @@ class RiskGovernor:
                 "pause_until_utc": state.pause_until_utc.isoformat() if state.pause_until_utc else None,
                 "pause_reason": state.pause_reason,
                 "last_breach_reason": state.last_breach_reason,
+                "loss_streak_reset_at_utc": state.loss_streak_reset_at_utc.isoformat() if state.loss_streak_reset_at_utc else None,
             },
         }
 

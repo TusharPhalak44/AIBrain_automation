@@ -341,6 +341,12 @@ def init_db(bind_engine=None) -> None:
                     conn.commit()
                 except Exception:
                     pass
+            # risk_governor_state operator-resume marker for the losing-streak stop
+            try:
+                conn.execute(text("ALTER TABLE risk_governor_state ADD COLUMN loss_streak_reset_at_utc DATETIME NULL;"))
+                conn.commit()
+            except Exception:
+                pass
             # ai_strategy_proposals llm_model column
             try:
                 conn.execute(text("ALTER TABLE ai_strategy_proposals ADD COLUMN llm_model VARCHAR(64) NULL;"))

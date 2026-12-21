@@ -1044,6 +1044,8 @@ class RiskGovernorState(Base):
     weekly_lock_ack_required: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     monthly_review_required: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     last_breach_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    # Set when the operator leaves HALTED: only losses closed after this count toward the losing-streak stop
+    loss_streak_reset_at_utc: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     updated_at_utc: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=now_utc, onupdate=now_utc, nullable=False
     )
