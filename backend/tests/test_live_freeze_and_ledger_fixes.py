@@ -73,3 +73,42 @@ def test_busy_baseline_row_never_blocks_the_check(test_engine, db_session):
         holder.rollback()
         holder.close()
         db_session.rollback()
+
+
+def _fake_broker(monkeypatch, positions, deals=()):
+    mt5 = SimpleNamespace(
+        terminal_info=lambda: True, orders_get=lambda: [], history_deals_get=lambda *a, **k: list(deals),
+        positions_get=lambda ticket=None: [p for p in positions if ticket in (None, p.ticket)],
+        DEAL_ENTRY_OUT=1, DEAL_ENTRY_INOUT=2,
+    )
+    monkeypatch.setitem(__import__("sys").modules, "MetaTrader5", mt5)
+    monkeypatch.setattr(dr.mt5_actor, "execute_sync", lambda fn, *a, **k: fn())
+    monkeypatch.setattr(dr, "compute_broker_offset_sec", lambda *a, **k: 0)
+
+
+def test_ledger_follows_a_stop_moved_by_the_ea(db_session, monkeypatch):
+    db_session.add(_trade(886001))
+    db_session.commit()
+    _fake_broker(monkeypatch, [SimpleNamespace(ticket=886001, volume=0.01, sl=45682.97, tp=0, comment="", symbol="BTCUSD")])
+    dr.deal_reconciler.reconcile_open_and_submitting_sync(db=db_session)
+    row = db_session.query(TradeLedger).filter_by(position_id=886001).one()
+    assert (float(row.sl), float(row.initial_sl), row.status) == (45682.97, 46110.09, "PARTIAL_TP1")
+
+    ts = int((now_utc() - timedelta(minutes=1)).timestamp())
+    deal = dict(commission=0.0, swap=0.0, fee=0.0, time=ts, symbol="BTCUSD", position_id=886001)
+    deals = [
+        SimpleNamespace(entry=0, price=45866.65, profit=0.0, volume=0.02, reason=3, comment="", **deal),
+        SimpleNamespace(entry=1, price=45499.85, profit=3.67, volume=0.01, reason=3, comment="", **deal),
+        SimpleNamespace(entry=1, price=45557.05, profit=3.10, volume=0.01, reason=4, comment="[sl 45555.88]", **deal),
+    ]
+    _fake_broker(monkeypatch, [], deals)
+    dr.deal_reconciler.reconcile_open_and_submitting_sync(db=db_session)
+    db_session.refresh(row)
+    assert (row.status, float(row.sl), float(row.initial_sl), float(row.net_pnl)) == ("CLOSED", 45555.88, 46110.09, 6.77)
+    db_session.delete(row)
+    db_session.commit()
+
+
+@pytest.mark.parametrize("comment,expected", [("[sl 45555.88]", 45555.88), ("[tp 45427.32]", None), ("", None)])
+def test_parse_broker_stop(comment, expected):
+    assert dr.parse_broker_stop(comment) == expected

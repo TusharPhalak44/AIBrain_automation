@@ -10,6 +10,7 @@ from decimal import Decimal
 import inspect
 import json
 import logging
+import re
 from typing import Any, Dict, List, Optional, Tuple
 from sqlalchemy.orm import Session
 
@@ -21,6 +22,12 @@ from backend.app.mt5_bridge.mt5_actor import mt5_actor, PriorityLevel
 from backend.app.mt5_bridge.connector import mt5_connector
 
 logger = logging.getLogger(__name__)
+
+
+def parse_broker_stop(comment: str) -> Optional[float]:
+    """Stop price from the broker's stop-out deal comment, e.g. '[sl 45555.88]'."""
+    m = re.search(r"\[sl\s+([0-9]+(?:\.[0-9]+)?)\]", comment or "", re.IGNORECASE)
+    return float(m.group(1)) if m and float(m.group(1)) > 0 else None
 
 
 def compute_immutable_r_multiple(
@@ -555,6 +562,13 @@ class DealReconciler:
                             trade.lots = Decimal(str(live_vol))
                             trade.status = "PARTIAL_TP1"
                             db.commit()
+                        # The EA backstop or the operator can move the stop too: the broker's stop is the true one
+                        live_sl = round(float(getattr(live_p, "sl", 0.0) or 0.0), 6)
+                        if live_sl > 0 and abs(live_sl - float(trade.sl or 0.0)) > 1e-6:
+                            if not trade.initial_sl or float(trade.initial_sl) <= 0:
+                                trade.initial_sl = trade.sl
+                            trade.sl = Decimal(str(live_sl))
+                            db.commit()
                     continue
 
                 # Position no longer open on broker -> fetch position deals strictly through mt5_actor
@@ -611,6 +625,11 @@ class DealReconciler:
                     trade.r_multiple = r_mult
                     trade.exit_reason = exit_reason
                     trade.closed_at_utc = closed_at
+                    final_sl = parse_broker_stop(comment)
+                    if final_sl is not None:
+                        if not trade.initial_sl or float(trade.initial_sl) <= 0:
+                            trade.initial_sl = trade.sl
+                        trade.sl = Decimal(str(final_sl))
 
                     reconciled_trades.append({
                         "id": trade.id,
