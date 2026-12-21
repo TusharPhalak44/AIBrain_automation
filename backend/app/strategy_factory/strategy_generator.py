@@ -1310,6 +1310,8 @@ def classify_llm_api_exception(exc: Exception) -> str:
 
 
 MAX_RESEARCH_PROMPT_CHARS = 3500
+# The DSL catalog plus the output example alone exceed 3500, so the new-setup prompt needs its own limit
+MAX_NEW_SETUP_PROMPT_CHARS = 5000
 MAX_RESEARCH_OUTPUT_TOKENS = 1500
 _LLM_PROMPT_CACHE: Dict[str, Dict[str, Any]] = {}
 _LLM_PROMPT_CACHE_MAX = 256
@@ -1811,15 +1813,16 @@ class StrategyGenerator:
             f"ALLOWED_TOP_KEYS ONLY: {','.join(get_allowed_top_level_dsl_keys())} "
             "(FORBIDDEN: setup_name, setup_id, execution_tf, trade_mode, version, direction, comment).\n"
         )
-        prompt = (
+        head = (
             "Quant researcher: invent ONE causal Building-Block DSL setup. STRICT RAW JSON ONLY (no code/fences).\n"
             f"TARGET: symbol={target_symbol} signal_tf={target_tf}; mode=SCALP|SWING; aim for high trade frequency.\n"
             f"{_rr_line}"
             f"{_allowed_keys_line}"
             f"HARD_DONT_RULES:\n{dont_block}\n"
-            f"{summary_block}"
-            f"{existing_line}"
+        )
+        schema = (
             f"{catalog_txt}\n"
+            "Use only the parameter names listed above, exactly as spelled.\n"
             "OUTPUT_JSON:\n"
             f'{{"name":"Short name","symbol":"{target_symbol}","signal_tf":"{target_tf}","htf_filter":"H4",'
             '"session_window":"LONDON","entry_type":"MARKET","mode":"SCALP",'
@@ -1830,7 +1833,13 @@ class StrategyGenerator:
             '"exit_profile":{"trail_mode":"ATR_CHANDELIER","be_trigger_r":0.8,"be_offset_r":0.05,"chandelier_atr_mult":2.2,"time_stop_bars":0,"weekend_triple_swap_exit":true},'
             '"rationale":"brief edge hypothesis"}'
         )
-        return prompt[:MAX_RESEARCH_PROMPT_CHARS]
+        # Only the optional history may be shortened. Cutting the end removed the schema, and the model then
+        # invented parameter names that validation rejected.
+        room = max(0, MAX_NEW_SETUP_PROMPT_CHARS - len(head) - len(schema) - 1)
+        history = f"{summary_block}{existing_line}"[:room]
+        if history and not history.endswith("\n"):
+            history += "\n"
+        return head + history + schema
 
     def _deterministic_new_setup_dsl(
         self,

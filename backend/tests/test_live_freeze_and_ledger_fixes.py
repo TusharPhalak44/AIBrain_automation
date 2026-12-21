@@ -147,3 +147,18 @@ async def test_disabled_pair_is_not_scanned_even_by_hand(db_session, monkeypatch
     db_session.commit()
     sched = sched_mod.LiveIntervalScheduler()
     assert await sched.execute_pair_scan("BRENTCash#", db=db_session, bypass_circuit_breaker=True) is None
+
+
+def test_invented_time_stop_names_map_to_the_real_one():
+    from backend.app.strategy_factory.setup_dsl import normalize_dsl_setup
+
+    raw = {
+        "name": "Sweep scalp", "symbol": "XRPUSD#", "signal_tf": "M15", "mode": "SCALP", "session_window": "ALL", "entry_type": "MARKET",
+        "htf_filter": "H4", "rationale": "Sweep and reclaim scalp", "entry_trigger": {"kind": "SWEEP_RECLAIM", "lookback": 15, "wick_ratio_min": 0.25},
+        "filters": [], "sl_profile": {"sl_mode": "ATR_MULT", "atr_period": 14, "atr_mult": 1.5},
+        "tp_profile": {"tp_mode": "FIXED_R", "tp1_r": 1.5, "tp2_r": 2.8, "partial_pct_at_tp1": 50},
+        "exit_profile": {"trail_mode": "HWM_TIERS", "be_trigger_r": 0.8, "be_offset_r": 0.05, "timeout_bars": 24},
+    }
+    res = normalize_dsl_setup(raw)
+    assert res.ok, res.error
+    assert res.spec.exit_profile.time_stop_bars == 24

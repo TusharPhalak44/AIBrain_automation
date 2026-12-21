@@ -2,6 +2,7 @@
 
 from backend.app.strategy_factory.strategy_generator import (
     MAX_RESEARCH_OUTPUT_TOKENS,
+    MAX_NEW_SETUP_PROMPT_CHARS,
     MAX_RESEARCH_PROMPT_CHARS,
     StrategyGenerator,
     _LLM_PROMPT_CACHE,
@@ -25,7 +26,9 @@ def test_prompts_under_3500_chars_and_max_output_1500(db_session):
         pair_summary="y" * 1000,
     )
     assert len(p_tune) <= MAX_RESEARCH_PROMPT_CHARS == 3500
-    assert len(p_new) <= MAX_RESEARCH_PROMPT_CHARS == 3500
+    assert len(p_new) <= MAX_NEW_SETUP_PROMPT_CHARS == 5000
+    assert p_new.endswith('"rationale":"brief edge hypothesis"}')
+    assert "time_stop_bars" in p_new
     assert MAX_RESEARCH_OUTPUT_TOKENS == 1500
 
 

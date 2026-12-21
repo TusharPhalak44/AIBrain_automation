@@ -545,6 +545,8 @@ def dsl_spec_to_public_dict(spec: SetupDSLSpec) -> Dict[str, Any]:
     return d
 
 
+_TIME_STOP_SYNONYMS = ("timeout_bars", "time_exit_bars", "max_holding_bars", "max_bars_in_trade")
+
 _TOP_KEY_SYNONYMS: Dict[str, str] = {
     "setup_name": "name",
     "strategy_name": "name",
@@ -651,6 +653,14 @@ def normalize_dsl_setup(raw: Any, *, legacy: bool = False) -> DSLNormalizationRe
     for key, model in (("sl_profile", DSLSLProfile), ("tp_profile", DSLTPProfile), ("exit_profile", DSLExitProfile)):
         blk = work.get(key)
         if isinstance(blk, dict):
+            if key == "exit_profile":
+                blk = dict(blk)
+                for alias in _TIME_STOP_SYNONYMS:
+                    if alias in blk:
+                        value = blk.pop(alias)
+                        blk.setdefault("time_stop_bars", value)
+                        warnings.append(f"KEY_NORMALIZED: exit_profile.{alias} -> time_stop_bars")
+                work[key] = blk
             unknown = sorted(k for k in blk if k not in _block_fields(model))
             if unknown:
                 return DSLNormalizationResult(
