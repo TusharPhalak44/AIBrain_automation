@@ -54,3 +54,6 @@ Thumbs.db
 
 # Local logs/spool & compiled EA artefacts
 *.ex5
+
+# Local database dumps (contain encrypted secrets)
+backups/
