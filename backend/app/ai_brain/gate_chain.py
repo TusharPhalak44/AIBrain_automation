@@ -72,6 +72,7 @@ class GateCapabilities:
     check_open_position_lock: bool = True
     check_circuit_breaker: bool = True
     check_cooldown: bool = True
+    check_reentry_guard: bool = True
     check_portfolio_caps: bool = True
     check_risk_governor: bool = True
     check_spread_filter: bool = True
@@ -154,6 +155,7 @@ class GateCapabilities:
             check_open_position_lock=False,
             check_circuit_breaker=False,
             check_cooldown=False,
+            check_reentry_guard=False,
             check_portfolio_caps=False,
             check_risk_governor=False,
             check_spread_filter=bool(g.get("spread_filter", True)),
@@ -167,7 +169,7 @@ class GateCapabilities:
             spread_and_naked_before_geometry=True,
             htf_before_learned_rules=True,
             evaluate_shadow_rules=False,
-            increment_rule_triggers=True,
+            increment_rule_triggers=False,  # a simulation must not inflate live rule trigger counts
         )
 
 
@@ -363,6 +365,16 @@ class GateChain:
                 return _fail("COOLDOWN", "COOLDOWN_ACTIVE", msg)
             gates_passed.append("COOLDOWN")
 
+        if capabilities.check_reentry_guard and db is not None:
+            from backend.app.ai_brain.reentry_guard import check_reentry_guard
+
+            ok, msg = check_reentry_guard(
+                db, symbol, direction, (candidate.context or {}).get("h1_structure"), now
+            )
+            if not ok:
+                return _fail("REENTRY_GUARD", "REENTRY_BLOCKED", msg)
+            gates_passed.append("REENTRY_GUARD")
+
         if capabilities.check_portfolio_caps and portfolio_cap_checker and db is not None:
             ok, msg = portfolio_cap_checker(symbol, direction, float(candidate.risk_pct), db)
             if not ok:
@@ -462,11 +474,6 @@ class GateChain:
             clamped_mult = clamp_adaptive_risk_multiplier(risk_multiplier)
             if clamped_mult <= 0.0:
                 return _fail("RISK_ENGINE", "ADAPTIVE_RISK_PAUSED", "Adaptive risk multiplier is 0.0 (paused).")
-            _htf_is_neutral = str(candidate.htf_consensus or candidate.htf_bias or "NEUTRAL").upper() in ("NEUTRAL", "NEUTRAL_WAIT")
-            if mode == "SWING" and _htf_is_neutral:
-                clamped_mult = clamped_mult * 0.50
-                ctx["htf_neutral_half"] = True
-                logger.info(f"[HTF_NEUTRAL_HALF] {symbol} SWING {direction}: applying 50% risk multiplier (eff_mult={clamped_mult:.3f})")
             eff_risk_pct = float(candidate.risk_pct) * clamped_mult
             eff_max_dollar = min(max_dollar_risk, max_dollar_risk * clamped_mult)
 
@@ -509,9 +516,8 @@ class GateChain:
 
         def _run_htf() -> Optional[GateResult]:
             _cons_u = str(candidate.htf_consensus or "NEUTRAL").upper()
-            _is_swing_neutral = (mode == "SWING" and _cons_u in ("NEUTRAL", "NEUTRAL_WAIT"))
             if capabilities.check_htf_consensus_non_neutral:
-                if _cons_u == "NEUTRAL" and not _is_swing_neutral:
+                if _cons_u == "NEUTRAL":
                     return _fail("HTF_CONSENSUS", "BLOCKED_HTF_COUNTER_TREND", "HTF H4/H2/H1 consensus is NEUTRAL")
             if capabilities.check_htf_counter_trend:
                 bias_in = candidate.htf_bias if candidate.htf_bias else candidate.htf_consensus
@@ -520,12 +526,7 @@ class GateChain:
                 )
                 if not htf_ok:
                     return _fail("HTF_COUNTER_TREND", "BLOCKED_HTF_COUNTER_TREND", htf_msg)
-                if htf_msg == "HTF_NEUTRAL_HALF" or _is_swing_neutral:
-                    ctx["htf_neutral_half"] = True
-                    gates_passed.append("HTF_NEUTRAL_HALF")
-                    logger.info(f"[HTF_NEUTRAL_HALF] {symbol} SWING {direction} allowed on NEUTRAL HTF at 50% risk.")
-                else:
-                    gates_passed.append("HTF_LOCK")
+                gates_passed.append("HTF_LOCK")
             return None
 
         def _run_friday() -> Optional[GateResult]:

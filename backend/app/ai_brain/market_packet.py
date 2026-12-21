@@ -99,6 +99,7 @@ class MarketPacket:
     short_horizon_targets: Dict[str, Any] = field(default_factory=dict)
     htf_bias_consensus: Dict[str, Any] = field(default_factory=dict)
     features: Dict[str, Any] = field(default_factory=dict)
+    scan_mode: str = ""  # SCALP | SWING: the horizon this scan evaluates (set by the scheduler)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

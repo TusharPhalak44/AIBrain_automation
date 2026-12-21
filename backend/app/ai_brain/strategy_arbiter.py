@@ -31,7 +31,7 @@ from datetime import datetime
 import hashlib
 import json
 import logging
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 from sqlalchemy.orm import Session
 
 from backend.app.core.clock_sync import now_utc
@@ -190,6 +190,17 @@ class ArbiterDecision:
         }
 
 
+def _targets_view(short_horizon_targets: Optional[Dict[str, Any]]) -> Tuple[bool, float, float, float]:
+    """(valid, sl, tp1, tp2) from `compute_short_horizon_targets` output.
+
+    Key names must match the engine's: a mismatch here once disabled target precedence everywhere except unit tests.
+    """
+    sh = short_horizon_targets or {}
+    valid = bool(sh.get("valid_target"))
+    sl = float(sh.get("candidate_sl") or 0.0)
+    return valid, sl, float(sh.get("candidate_tp1") or 0.0), float(sh.get("candidate_tp2") or 0.0)
+
+
 class StrategyArbiter:
     """Deterministic Signal Bus Arbiter resolving overlaps, conflicts, and Target/SL precedence."""
 
@@ -229,15 +240,16 @@ class StrategyArbiter:
         }
 
         sh = short_horizon_targets or {}
-        sh_valid = bool(sh.get("has_valid_target"))
-        sh_sl = float(sh.get("sl_candidate") or 0.0)
-        sh_tp1 = float(sh.get("candidate_tp1") or 0.0)
-        sh_tp2 = float(sh.get("candidate_tp2") or 0.0)
+        sh_valid, sh_sl, sh_tp1, sh_tp2 = _targets_view(sh)
+        # Targets are computed per mode and direction; never apply SWING geometry to a SCALP (or BUY to a SELL).
+        sh_matches = (not sh.get("mode") or str(sh["mode"]).upper() == candidate.mode) and (
+            not sh.get("direction") or str(sh["direction"]).upper() == candidate.direction
+        )
         sh_entry = float(candidate.entry or sh.get("entry") or 0.0)
 
         # Verify M15 structural geometry matches candidate direction
         m15_geom_ok = False
-        if sh_valid and sh_entry > 0 and sh_sl > 0 and sh_tp1 > 0 and sh_tp2 > 0:
+        if sh_matches and sh_valid and sh_entry > 0 and sh_sl > 0 and sh_tp1 > 0 and sh_tp2 > 0:
             if candidate.direction == "BUY":
                 m15_geom_ok = sh_sl < sh_entry < sh_tp1 <= sh_tp2
             else:
@@ -254,6 +266,12 @@ class StrategyArbiter:
             log_entry["applied_tp1"] = sh_tp1
             log_entry["applied_tp2"] = sh_tp2
         else:
+            # Keep the candidate's targets, but a stop inside the structural noise floor is widened to it (lots are
+            # sized from the final stop, so the money at risk is unchanged). The R:R gate then accepts or rejects.
+            wider = 0.0 < sh_sl < candidate.sl if candidate.direction == "BUY" else sh_sl > candidate.sl > 0
+            if sh_matches and wider:
+                log_entry["sl_widened_from"] = float(candidate.sl)
+                candidate.sl = sh_sl
             candidate.target_source = "CANDIDATE_FALLBACK"
             log_entry["authoritative_source"] = "CANDIDATE_FALLBACK"
             log_entry["applied_sl"] = float(candidate.sl)
@@ -282,11 +300,9 @@ class StrategyArbiter:
             return None
         direction = "BUY" if htf_u == "BULLISH" else "SELL"
         sh = short_horizon_targets or {}
-        if not sh.get("has_valid_target"):
+        sh_valid, sl, tp1, tp2 = _targets_view(sh)
+        if not sh_valid:
             return None
-        sl = float(sh.get("sl_candidate") or 0.0)
-        tp1 = float(sh.get("candidate_tp1") or 0.0)
-        tp2 = float(sh.get("candidate_tp2") or 0.0)
         if entry <= 0 or sl <= 0 or tp1 <= 0 or tp2 <= 0:
             return None
         rr = _planned_rr(direction, entry, sl, tp2)
@@ -349,7 +365,7 @@ class StrategyArbiter:
         self,
         candidates: List[SignalCandidate],
         htf_consensus: str = "NEUTRAL",
-        short_horizon_targets: Optional[Dict[str, Any]] = None,
+        short_horizon_targets: Union[None, Dict[str, Any], Callable[[SignalCandidate], Optional[Dict[str, Any]]]] = None,
         active_swing_direction: Optional[str] = None,
         scalp_swing_policy: str = "SWING_OWNS_DIRECTION",
         dedupe_window_bars: int = 2,
@@ -361,6 +377,9 @@ class StrategyArbiter:
     ) -> ArbiterDecision:
         """
         Coordinate all normalized SignalCandidates for a symbol on a closed bar.
+
+        `short_horizon_targets` may be a callable `candidate -> targets`, so every candidate is measured against
+        structure computed for its own mode, direction and entry.
 
         Steps:
         1. Apply fixed Target/SL precedence (M15 structure authoritative over hints).
@@ -392,7 +411,8 @@ class StrategyArbiter:
         precedence_log: List[Dict[str, Any]] = []
         processed: List[SignalCandidate] = []
         for c in candidates:
-            c_upd, p_log = self.apply_target_precedence(c, short_horizon_targets)
+            sh_c = short_horizon_targets(c) if callable(short_horizon_targets) else short_horizon_targets
+            c_upd, p_log = self.apply_target_precedence(c, sh_c)
             processed.append(c_upd)
             precedence_log.append(p_log)
 

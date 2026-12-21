@@ -242,6 +242,15 @@ def convert_legacy_condition(condition: Dict[str, Any]) -> Tuple[Optional[Dict[s
     return None, f"Non-convertible legacy indicator '{indicator or 'unknown'}'"
 
 
+def is_enforceable(condition_json: Optional[str]) -> bool:
+    """True when the live gate can evaluate this condition. The prompt lists only these rules, so Gemini and the
+    gate enforce the same set (legacy sweep/regime rules used to block in the prompt but never in code)."""
+    try:
+        return convert_legacy_condition(json.loads(condition_json or "{}"))[0] is not None
+    except (TypeError, ValueError):
+        return False
+
+
 class RuleEngine:
     """Unified learned-rule evaluator, shadow validator, and legacy migrator."""
 

@@ -540,7 +540,7 @@ def test_dsl_unknown_key_auto_map_repair_and_prompt_allowlist():
         assert k in p
 
 
-def test_swing_htf_neutral_half_risk_allowed_and_opposing_blocked():
+def test_neutral_htf_blocks_both_modes_everywhere():
     from datetime import datetime, timedelta, timezone
     from decimal import Decimal
     import pandas as pd
@@ -549,21 +549,21 @@ def test_swing_htf_neutral_half_risk_allowed_and_opposing_blocked():
     from backend.app.ai_brain.scheduler import scheduler as sched
     from backend.app.db.models import TradePlan
 
-    # 1. check_htf_counter_trend_gate: SWING + NEUTRAL -> HTF_NEUTRAL_HALF; SCALP + NEUTRAL -> blocked; SWING + opposing -> blocked
-    ok_sw, msg_sw = check_htf_counter_trend_gate("GOLD#", "BUY", "NEUTRAL", mode="SWING")
-    assert ok_sw is True and msg_sw == "HTF_NEUTRAL_HALF"
+    # 1. No trend, no trade: NEUTRAL blocks SWING exactly like SCALP (SWING used to pass at half risk)
+    ok_sw, _ = check_htf_counter_trend_gate("GOLD#", "BUY", "NEUTRAL", mode="SWING")
+    assert ok_sw is False
     ok_sc, _ = check_htf_counter_trend_gate("GOLD#", "BUY", "NEUTRAL", mode="SCALP")
     assert ok_sc is False
     ok_opp, _ = check_htf_counter_trend_gate("GOLD#", "BUY", "BEARISH", mode="SWING")
     assert ok_opp is False
 
-    # 2. check_gemini_skip_policy: SWING + NEUTRAL is NOT skipped; SCALP + NEUTRAL IS skipped
+    # 2. No Gemini call is spent on a NEUTRAL pair in either mode
     skip_sw, _ = sched.check_gemini_skip_policy("GOLD#", None, "NEUTRAL", dealing_range_pct=50.0, mode="SWING")
     skip_sc, _ = sched.check_gemini_skip_policy("GOLD#", None, "NEUTRAL", dealing_range_pct=50.0, mode="SCALP")
-    assert skip_sw is False
+    assert skip_sw is True
     assert skip_sc is True
 
-    # 3. evaluate_m1_trigger: SWING plan stays ARMED / triggers when HTF is NEUTRAL (not invalidated)
+    # 3. An ARMED SWING plan is invalidated when the trend degrades to NEUTRAL, and triggers when it holds
     now = datetime.now(timezone.utc)
     plan = TradePlan(
         symbol="GOLD#",
@@ -584,17 +584,18 @@ def test_swing_htf_neutral_half_risk_allowed_and_opposing_blocked():
         else {"time": t, "open": 2602.0, "high": 2604.0, "low": 2601.0, "close": 2602.5, "tick_volume": 80, "spread": 10}
         for i, t in enumerate(times)
     ]
-    ev = evaluate_m1_trigger(
-        plan=plan,
-        df_m1=pd.DataFrame(rows),
-        current_spread_points=10,
-        max_spread_points=80,
-        news_blackout_active=False,
-        current_htf_bias="NEUTRAL",
-        now_dt=now,
-        exclude_forming=True,
-    )
-    assert ev["action"] == "TRIGGER"
+    for bias, expected in (("NEUTRAL", "INVALIDATED"), ("BULLISH", "TRIGGER")):
+        ev = evaluate_m1_trigger(
+            plan=plan,
+            df_m1=pd.DataFrame(rows),
+            current_spread_points=10,
+            max_spread_points=80,
+            news_blackout_active=False,
+            current_htf_bias=bias,
+            now_dt=now,
+            exclude_forming=True,
+        )
+        assert ev["action"] == expected
 
 
 def test_select_next_research_target_skips_dont_rule_cells_before_gemini(db_session):

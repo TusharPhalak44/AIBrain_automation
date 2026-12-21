@@ -73,10 +73,7 @@ def evaluate_m1_trigger(
         if (not is_buy) and bias_u in ("BULLISH", "ONLY_BUY"):
             return {"action": "INVALIDATED", "reason": f"HTF bias flipped to {bias_u} against SELL plan."}
         if bias_u in ("NEUTRAL", "NEUTRAL_WAIT") and arch != "RANGE_EXTREME_FADE":
-            plan_mode_u = str(getattr(plan, "mode", "SCALP") or "SCALP").upper()
-            if plan_mode_u != "SWING":
-                return {"action": "INVALIDATED", "reason": f"HTF bias degraded to {bias_u}."}
-            # SWING allowed on HTF NEUTRAL (not opposing) at 50% risk if M15 structure + trigger pass (HTF_NEUTRAL_HALF)
+            return {"action": "INVALIDATED", "reason": f"HTF bias degraded to {bias_u}."}
 
     if df_m1 is None or len(df_m1) < 12:
         return {"action": "WAIT", "reason": "Insufficient M1 bars (<12)."}
@@ -258,6 +255,7 @@ class M1TriggerWatcher:
         from backend.app.ai_brain.swing_structure_engine import (
             compute_htf_bias_consensus,
             compute_short_horizon_targets,
+            consensus_for_mode,
         )
         from backend.app.ai_brain.scheduler import scheduler
 
@@ -308,7 +306,7 @@ class M1TriggerWatcher:
             news_active = bool(news_res and news_res.is_blackout)
 
             # Optional HTF bias flip check if HTF bars provided
-            cur_htf_bias = None
+            cons: Optional[Dict[str, Any]] = None
             if sym_dfs.get("H4") is not None and sym_dfs.get("H1") is not None:
                 cons = compute_htf_bias_consensus(
                     df_h4=sym_dfs.get("H4"),
@@ -317,12 +315,11 @@ class M1TriggerWatcher:
                     exclude_forming=True,
                     symbol=sym,
                 )
-                cur_htf_bias = cons["consensus"]
             elif custom_dfs_by_symbol is None:
                 # LIVE: re-evaluate H4/H2/H1 consensus (cached) so a bias flip really invalidates the plan.
                 cached = self._htf_cache.get(sym)
                 if cached and (time.monotonic() - cached[0]) < _HTF_TTL_SEC:
-                    cur_htf_bias = cached[1]
+                    cons = cached[1]
                 else:
                     try:
                         live_h4 = await market_packet_compiler.fetch_timeframe_bars(sym, "H4")
@@ -333,10 +330,11 @@ class M1TriggerWatcher:
                                 df_h4=live_h4, df_h2=live_h2, df_h1=live_h1,
                                 exclude_forming=True, symbol=sym,
                             )
-                            cur_htf_bias = cons["consensus"]
-                            self._htf_cache[sym] = (time.monotonic(), cur_htf_bias)
+                            self._htf_cache[sym] = (time.monotonic(), cons)
                     except Exception as htf_err:
                         logger.warning(f"[{sym}] Live HTF re-check failed ({type(htf_err).__name__}); plan kept unchanged this tick.")
+
+            cur_htf_bias = consensus_for_mode(cons, plan.mode or "SCALP") if cons else None
 
             ev = evaluate_m1_trigger(
                 plan=plan,
@@ -430,6 +428,9 @@ class M1TriggerWatcher:
                     db.commit()
                     outcomes.append({"plan_id": plan.id, "symbol": sym, "status": "INVALIDATED", "reason": plan.invalidation_reason})
                     continue
+
+                if cons:
+                    sh["h1_structure"] = cons.get("h1_structure")
 
                 plan.status = "TRIGGERED"
                 plan.triggered_at_utc = now

@@ -14,7 +14,9 @@ from datetime import datetime, timezone, timedelta
 from decimal import Decimal
 import json
 import logging
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
+
+import pandas as pd
 from sqlalchemy.orm import Session
 
 from backend.app.core.account_state import account_state_service
@@ -67,6 +69,9 @@ from backend.app.core.risk_governor import risk_governor
 logger = logging.getLogger(__name__)
 
 # Correlation Buckets (FX_CURRENCIES & decompose_fx_symbol imported from portfolio_risk SSOT)
+# A Gemini WAIT may arm an M1 plan only at or above this confidence.
+MIN_WAIT_RADAR_CONFIDENCE = 0.50
+
 CRUDE_SYMBOLS = {"OILCASH", "BRENTCASH"}
 METALS_SYMBOLS = {"GOLD", "SILVER", "XAUUSD", "XAGUSD"}
 CRYPTO_SYMBOLS = {"BTCUSD", "ETHUSD", "SOLUSD", "XRPUSD"}
@@ -179,21 +184,11 @@ class LiveIntervalScheduler:
         if isinstance(nb, dict) and nb.get("is_blackout"):
             return False, f"GATE1_NEWS_BLACKOUT:{nb.get('event_title', 'Tier-1')}"
 
-        # Gate 2a: ADR exhaustion (>= 85%)
-        try:
-            tf_bd = getattr(packet, "timeframe_breakdown", None) or {}
-            d1_bd = tf_bd.get("D1", {}) if isinstance(tf_bd, dict) else {}
-            adr14 = float(d1_bd.get("atr14", 0.0) or 0.0)
-            bid = float(getattr(packet, "bid", 0.0) or 0.0)
-            pdh = getattr(packet, "pdh", None)
-            pdl = getattr(packet, "pdl", None)
-            if adr14 > 0 and bid > 0 and pdh is not None and pdl is not None:
-                today_move = max(abs(bid - float(pdl)), abs(float(pdh) - bid))
-                adr_used_pct = (today_move / adr14) * 100.0
-                if adr_used_pct >= 85.0:
-                    return False, f"GATE2_ADR_EXHAUSTED:{adr_used_pct:.1f}%>=85%"
-        except Exception:
-            pass
+        # Gate 2a: ADR exhaustion (>= 85%). `adr_used_pct` is today's high-low range / ADR14 from the target engine:
+        # the same number the prompt and the learned rules see.
+        adr_used_pct = float((getattr(packet, "short_horizon_targets", None) or {}).get("adr_used_pct") or 0.0)
+        if adr_used_pct >= 85.0:
+            return False, f"GATE2_ADR_EXHAUSTED:{adr_used_pct:.1f}%>=85%"
 
         # Gate 2b: Dealing-range extreme vs HTF bias (BUY > 85% or SELL < 15%)
         try:
@@ -296,12 +291,41 @@ class LiveIntervalScheduler:
                 dealing_range_pct is not None
                 and (float(dealing_range_pct) <= 15.0 or float(dealing_range_pct) >= 85.0)
             )
-            is_swing_mode = str(mode or "").upper() == "SWING"
-            if not is_range_fade and not is_swing_mode:
+            if not is_range_fade:
                 self._gemini_counters["skipped_neutral_htf"] += 1
                 return True, f"HTF consensus NEUTRAL on {sym_key} (not a range-fade extreme); Gemini call skipped"
 
         return False, None
+
+    @staticmethod
+    def select_scan_mode(
+        modes: List[str],
+        htf_cons: Optional[Dict[str, Any]],
+        targets_by_mode: Dict[str, Dict[str, Any]],
+        candidate_signals: Optional[Dict[str, Any]] = None,
+        bar_time: Any = None,
+    ) -> str:
+        """
+        Pick the horizon this scan evaluates. A mode is tradeable when its trend filter is directional and its
+        structure targets pass R:R/spread. When both are, a fired sandbox strategy decides, otherwise SWING and SCALP
+        alternate per M15 bar, so neither horizon starves the other (previously SWING won every scan).
+        """
+        from backend.app.ai_brain.swing_structure_engine import consensus_for_mode
+
+        directional = [m for m in modes if consensus_for_mode(htf_cons, m) in ("BULLISH", "BEARISH")]
+        tradeable = [m for m in directional if (targets_by_mode.get(m) or {}).get("valid_target")]
+        pool = tradeable or directional or list(modes)
+        if len(pool) == 1:
+            return pool[0]
+        sigs = candidate_signals or {}
+        fired = [m for m in pool if sigs.get(f"{m.lower()}_signal")]
+        if len(fired) == 1:
+            return fired[0]
+        try:
+            bar_no = int(pd.Timestamp(bar_time).timestamp() // 900)
+        except Exception:
+            bar_no = 0
+        return pool[bar_no % len(pool)]
 
     def _get_db(self) -> Session:
         return self.session_factory()
@@ -1291,7 +1315,9 @@ class LiveIntervalScheduler:
                 )
                 return None
 
-            check_mode = "SCALP" if pair.scalp_enabled else "SWING"
+            # Both horizons are evaluated; session and cooldown rules differ per mode and only drop the mode they apply to.
+            scan_modes = [m for m, on in (("SWING", pair.swing_enabled), ("SCALP", pair.scalp_enabled)) if on]
+            check_mode = scan_modes[-1]
 
             # Weekend Check: Skip FOREX and COMMODITIES when markets are closed, keep CRYPTO 24/7
             if not is_symbol_trading_open(symbol, pair.asset_class, now):
@@ -1304,8 +1330,13 @@ class LiveIntervalScheduler:
 
             # Pair x Session Compatibility Matrix Gate (Blocks toxic Asian Gold, US Data GBP, Post-Pit Oil)
             from backend.app.core.instruments import check_session_compatibility
-            sess_compat = check_session_compatibility(symbol, mode=check_mode, ref_time_utc=now)
-            if not bypass_circuit_breaker and not sess_compat.get("allowed", True):
+            sess_by_mode = {
+                m: check_session_compatibility(symbol, mode=m, ref_time_utc=now) for m in ("SWING", "SCALP")
+            }
+            sess_compat = sess_by_mode[check_mode]
+            if not bypass_circuit_breaker:
+                scan_modes = [m for m in scan_modes if sess_by_mode[m].get("allowed", True)]
+            if not scan_modes:
                 if symbol in self.pair_schedules:
                     self.pair_schedules[symbol]["last_scan_ist"] = to_ist_str(now)
                     self.pair_schedules[symbol]["last_decision"] = "SESSION_BLOCKED"
@@ -1358,8 +1389,16 @@ class LiveIntervalScheduler:
 
             # 3. Post-Exit Cooldown Gate
             if not bypass_circuit_breaker:
-                cd_ok, cd_msg = self._check_post_exit_cooldown(symbol, check_mode, db)
-                if not cd_ok:
+                cd_msg = "OK"
+                ready_modes = []
+                for _m in scan_modes:
+                    _cd_ok, _cd_msg = self._check_post_exit_cooldown(symbol, _m, db)
+                    if _cd_ok:
+                        ready_modes.append(_m)
+                    else:
+                        cd_msg = _cd_msg
+                scan_modes = ready_modes
+                if not scan_modes:
                     if symbol in self.pair_schedules:
                         self.pair_schedules[symbol]["last_scan_ist"] = to_ist_str(now)
                         self.pair_schedules[symbol]["last_decision"] = "COOLDOWN_ACTIVE"
@@ -1380,15 +1419,14 @@ class LiveIntervalScheduler:
             fetched_df_h1 = None
             fetched_df_h4 = None
             fetched_df_d1 = None
+            targets_for = None
+            check_mode = scan_modes[0]
+            _htf_state = (getattr(packet, "htf_bias_consensus", None) or {}) if packet else {}
+            from backend.app.ai_brain.swing_structure_engine import compute_short_horizon_targets, consensus_for_mode
             try:
-                from backend.app.ai_brain.swing_structure_engine import compute_short_horizon_targets
                 from backend.app.core.instruments import get_symbol_spec as _get_spec
 
-                target_mode = "SCALP" if (pair.scalp_enabled and not pair.swing_enabled) else "SWING"
-                if packet and packet.candidate_signals.get("scalp_signal") and not packet.candidate_signals.get("swing_signal"):
-                    target_mode = "SCALP"
-
-                htf_cons = (getattr(packet, "htf_bias_consensus", None) or {}).get("consensus", "NEUTRAL")
+                htf_cons = _htf_state.get("consensus", "NEUTRAL")
                 cand_dir = "SELL" if htf_cons == "BEARISH" else (
                     "BUY" if htf_cons == "BULLISH" else (
                         "SELL" if (packet and (packet.swing_bias_h4_d1 == "BEARISH" or packet.scalp_bias_m15_h1 == "BEARISH")) else "BUY"
@@ -1421,17 +1459,12 @@ class LiveIntervalScheduler:
                 cap_mult_n = float(getattr(st, "m15_tp2_atr_cap_mult", 6.0) or 6.0) if st else 6.0
                 sp_price = abs(float(packet.ask) - float(packet.bid)) if (packet and packet.ask > packet.bid > 0) else 0.0
 
-                if ref_entry > 0:
-                    _sl_mode = (
-                        getattr(st, "sl_mode_scalp", "M15_STRUCTURE")
-                        if target_mode == "SCALP"
-                        else getattr(st, "sl_mode_swing", "M15_STRUCTURE")
-                    ) if st else "M15_STRUCTURE"
-                    sh_targets = compute_short_horizon_targets(
+                def targets_for(t_mode: str, t_dir: str, t_entry: float) -> Dict[str, Any]:
+                    return compute_short_horizon_targets(
                         symbol=symbol,
-                        direction=cand_dir,
-                        entry=ref_entry,
-                        mode=target_mode,
+                        direction=t_dir,
+                        entry=t_entry,
+                        mode=t_mode,
                         df_m15=df_m15,
                         df_m1=df_m1,
                         df_trigger=df_m15,
@@ -1441,8 +1474,17 @@ class LiveIntervalScheduler:
                         exclude_forming=True,
                         spread_price=sp_price,
                         max_atr_mult_n=cap_mult_n,
-                        sl_mode=_sl_mode,
+                        sl_mode=getattr(st, f"sl_mode_{t_mode.lower()}", None) or "M15_STRUCTURE",
                     )
+
+                if ref_entry > 0:
+                    targets_by_mode = {m: targets_for(m, cand_dir, ref_entry) for m in scan_modes}
+                    _bar_t = df_m15.iloc[-2]["time"] if df_m15 is not None and len(df_m15) >= 2 and "time" in df_m15.columns else None
+                    check_mode = self.select_scan_mode(
+                        scan_modes, _htf_state, targets_by_mode, getattr(packet, "candidate_signals", None), _bar_t
+                    )
+                    sh_targets = targets_by_mode[check_mode]
+                    target_mode = check_mode
                     if packet is not None:
                         packet.short_horizon_targets = sh_targets
                     if sh_targets.get("was_adr_clamped"):
@@ -1455,6 +1497,11 @@ class LiveIntervalScheduler:
                         )
             except Exception as sh_err:
                 logger.debug(f"Short-horizon target pre-compute note for {symbol}: {sh_err}")
+
+            sess_compat = sess_by_mode[check_mode]
+            _mode_cons = consensus_for_mode(_htf_state, check_mode)
+            if packet is not None:
+                packet.scan_mode = check_mode
 
             # 4c. Evaluate Promoted Phase 4/5 Factory Combinations (SHADOW -> log only; DEMO/LIVE -> GateChain + RiskGovernor)
             try:
@@ -1597,12 +1644,11 @@ class LiveIntervalScheduler:
                     logger.debug(f"Radar token budget check note: {_bud_err}")
 
                 # 5d. Stage A plan cache & NEUTRAL HTF skip
-                _htf_cons_64 = (getattr(packet, "htf_bias_consensus", None) or {}).get("consensus", "NEUTRAL") if packet else "NEUTRAL"
                 _sh_64 = getattr(packet, "short_horizon_targets", None) or {}
                 _skip_gem, _skip_reason = self.check_gemini_skip_policy(
                     symbol=symbol,
                     m15_bar_time=candle_time,
-                    htf_consensus=_htf_cons_64,
+                    htf_consensus=_mode_cons,
                     dealing_range_pct=_sh_64.get("dealing_range_pct"),
                     mode=check_mode,
                 )
@@ -1734,10 +1780,13 @@ class LiveIntervalScheduler:
             _raw_out_arm = (json.loads(report.raw_snapshot_json).get("output") if (report and report.raw_snapshot_json) else {}) or {}
             _up_d_arm = json.loads(report.upcoming_setup_json) if (report and report.upcoming_setup_json) else {}
             _watch_bias_arm = str(_up_d_arm.get("watch_bias") or "").upper()
+            # A WAIT may only arm a plan with the trend and with real conviction: a 25%-confidence WAIT once armed a
+            # counter-trend SELL that went straight to its stop.
             _has_directional_radar = bool(
                 report
                 and report.decision == "WAIT"
-                and _watch_bias_arm in ("BULLISH_WATCH", "BEARISH_WATCH")
+                and _watch_bias_arm == f"{_mode_cons}_WATCH"
+                and float(report.confidence or 0.0) >= MIN_WAIT_RADAR_CONFIDENCE
                 and _up_d_arm.get("trigger_zone_low")
                 and _up_d_arm.get("trigger_zone_high")
                 and (_up_d_arm.get("invalidation_price") or _up_d_arm.get("invalidation_level"))
@@ -1770,13 +1819,11 @@ class LiveIntervalScheduler:
                     )
                     if _geom_ok:
                         ttl_m = int(raw_out.get("plan_ttl_minutes") or (180 if _has_directional_radar else 90))
-                        plan_mode = (raw_out.get("trade_style") or up_d.get("trade_style") or up_d.get("setup_mode") or check_mode).upper()
-                        if plan_mode not in ("SCALP", "SWING"):
-                            plan_mode = check_mode.upper() if check_mode.upper() in ("SCALP", "SWING") else "SCALP"
+                        plan_mode = check_mode  # targets, prompt and trend filter were all built for this mode
                         if plan_mode == "SWING":
                             ttl_m = max(ttl_m, 180 if _has_directional_radar else 60)
                         new_mid = (float(z_low) + float(z_high)) / 2.0
-                        m15_atr_val = float(getattr(packet, "ltf_atr", 0.0) or 0.0)
+                        m15_atr_val = _cur_atr
                         existing_same = (
                             db.query(TradePlan)
                             .filter(
@@ -1787,6 +1834,7 @@ class LiveIntervalScheduler:
                             )
                             .first()
                         )
+                        keep_existing = False
                         if existing_same is not None:
                             old_mid = (float(existing_same.zone_low) + float(existing_same.zone_high)) / 2.0
                             if m15_atr_val <= 0 or abs(new_mid - old_mid) <= 0.5 * m15_atr_val:
@@ -1794,12 +1842,8 @@ class LiveIntervalScheduler:
                                     f"Keeping existing ARMED plan #{existing_same.id} for {symbol} {plan_mode} {p_dir} "
                                     f"(entry delta {abs(new_mid - old_mid):.5f} <= 0.5 ATR)"
                                 )
-                                existing_same = True
-                            else:
-                                existing_same = False
-                        if existing_same is True:
-                            pass
-                        else:
+                                keep_existing = True
+                        if not keep_existing:
                             # Phase 2.2: Single ARMED plan per (symbol, mode) — mark prior ARMED plans SUPERSEDED
                             strategy_arbiter.supersede_armed_plans(
                                 db=db,
@@ -1807,40 +1851,40 @@ class LiveIntervalScheduler:
                                 mode=plan_mode,
                                 reason="Superseded by fresher M15 plan",
                             )
-                        sh_json = json.dumps(getattr(packet, "short_horizon_targets", None) or {})
-                        htf_c = (getattr(packet, "htf_bias_consensus", None) or {}).get("consensus", "NEUTRAL")
-                        _cand_sl = report.stop_loss or (Decimal(str(up_d["planned_sl"])) if up_d.get("planned_sl") else None)
-                        _cand_tp1 = report.tp1 or (Decimal(str(up_d["planned_tp1"])) if up_d.get("planned_tp1") else None)
-                        _cand_tp2 = report.tp2 or (Decimal(str(up_d["planned_tp2"])) if up_d.get("planned_tp2") else None)
-                        new_plan = TradePlan(
-                            account_type=active_account.upper(),
-                            symbol=symbol,
-                            mode=plan_mode,
-                            direction=p_dir,
-                            status="ARMED",
-                            zone_low=Decimal(str(min(float(z_low), float(z_high)))),
-                            zone_high=Decimal(str(max(float(z_low), float(z_high)))),
-                            invalidation_price=Decimal(str(float(p_inval))),
-                            required_trigger_type=str(raw_out.get("required_m1_trigger_type") or "M1_ANY"),
-                            candidate_sl=_cand_sl,
-                            candidate_tp1=_cand_tp1,
-                            candidate_tp2=_cand_tp2,
-                            candidates_json=sh_json,
-                            htf_bias_consensus=htf_c,
-                            setup_archetype=str(raw_out.get("setup_archetype") or "NONE"),
-                            confidence=report.confidence or Decimal("0.75"),
-                            report_id=report.id,
-                            ttl_minutes=ttl_m,
-                            armed_at_utc=now,
-                            expires_at_utc=now + timedelta(minutes=ttl_m),
-                            thesis_text=report.thesis_text,
-                        )
-                        db.add(new_plan)
-                        db.commit()
-                        logger.info(
-                            f"Armed M1 TradePlan #{new_plan.id} for {symbol} ({plan_mode} {p_dir} "
-                            f"zone [{z_low}, {z_high}], src={'RADAR_WAIT' if _has_directional_radar else 'PRE_TRIGGER'})."
-                        )
+                            sh_json = json.dumps(getattr(packet, "short_horizon_targets", None) or {})
+                            htf_c = _mode_cons
+                            _cand_sl = report.stop_loss or (Decimal(str(up_d["planned_sl"])) if up_d.get("planned_sl") else None)
+                            _cand_tp1 = report.tp1 or (Decimal(str(up_d["planned_tp1"])) if up_d.get("planned_tp1") else None)
+                            _cand_tp2 = report.tp2 or (Decimal(str(up_d["planned_tp2"])) if up_d.get("planned_tp2") else None)
+                            new_plan = TradePlan(
+                                account_type=active_account.upper(),
+                                symbol=symbol,
+                                mode=plan_mode,
+                                direction=p_dir,
+                                status="ARMED",
+                                zone_low=Decimal(str(min(float(z_low), float(z_high)))),
+                                zone_high=Decimal(str(max(float(z_low), float(z_high)))),
+                                invalidation_price=Decimal(str(float(p_inval))),
+                                required_trigger_type=str(raw_out.get("required_m1_trigger_type") or "M1_ANY"),
+                                candidate_sl=_cand_sl,
+                                candidate_tp1=_cand_tp1,
+                                candidate_tp2=_cand_tp2,
+                                candidates_json=sh_json,
+                                htf_bias_consensus=htf_c,
+                                setup_archetype=str(raw_out.get("setup_archetype") or "NONE"),
+                                confidence=report.confidence or Decimal("0.75"),
+                                report_id=report.id,
+                                ttl_minutes=ttl_m,
+                                armed_at_utc=now,
+                                expires_at_utc=now + timedelta(minutes=ttl_m),
+                                thesis_text=report.thesis_text,
+                            )
+                            db.add(new_plan)
+                            db.commit()
+                            logger.info(
+                                f"Armed M1 TradePlan #{new_plan.id} for {symbol} ({plan_mode} {p_dir} "
+                                f"zone [{z_low}, {z_high}], src={'RADAR_WAIT' if _has_directional_radar else 'PRE_TRIGGER'})."
+                            )
                 except Exception as plan_err:
                     logger.warning(f"TradePlan arming note for {symbol}: {plan_err}")
 
@@ -1849,11 +1893,7 @@ class LiveIntervalScheduler:
 
             # Candidate trade approved for execution or staging (Phase 2 Signal Bus -> Arbiter -> Lock -> GateChain -> OrderExecutor)
             if report.decision.startswith("EXECUTE") or report.decision in ("PLACE_LIMIT", "STAGE_PENDING"):
-                rec_mode = (getattr(report, "recommended_mode", "") or "").upper()
-                if rec_mode in ("SCALP", "SWING"):
-                    mode = rec_mode
-                else:
-                    mode = "SCALP" if "SCALP" in report.decision else "SWING"
+                mode = check_mode  # the scan's horizon; a mode label in the model output cannot switch rule sets
 
                 entry = float(report.entry_price) if report.entry_price else packet.bid
                 sl = float(report.stop_loss) if report.stop_loss else 0.0
@@ -1861,7 +1901,7 @@ class LiveIntervalScheduler:
                 tp2 = float(report.tp2) if report.tp2 else 0.0
                 direction = "BUY" if sl < entry else "SELL"
 
-                _htf_c = (getattr(packet, "htf_bias_consensus", None) or {}).get("consensus", "NEUTRAL") if packet else "NEUTRAL"
+                _htf_c = consensus_for_mode(_htf_state, mode)
                 _sh_t = getattr(packet, "short_horizon_targets", None) or {}
                 bar_time_str = str(candle_time) if candle_time is not None else now.isoformat()
 
@@ -1932,7 +1972,10 @@ class LiveIntervalScheduler:
                 arb_decision = strategy_arbiter.arbitrate(
                     candidates=bus_candidates,
                     htf_consensus=_htf_c,
-                    short_horizon_targets=_sh_t if len(bus_candidates) > 1 else None,
+                    short_horizon_targets=(
+                        (lambda c: targets_for(c.mode, c.direction, c.entry) if c.entry > 0 else None)
+                        if targets_for else _sh_t
+                    ),
                     active_swing_direction=active_swing_dir,
                     scalp_swing_policy=arb_policy,
                     dedupe_window_bars=arb_dedupe,
@@ -1953,6 +1996,7 @@ class LiveIntervalScheduler:
 
                 sel = arb_decision.selected
                 mode = sel.mode
+                _htf_c = consensus_for_mode(_htf_state, mode)
                 direction = sel.direction
                 entry = sel.entry
                 sl = sel.sl
@@ -2069,6 +2113,7 @@ class LiveIntervalScheduler:
                     context={
                         "adr_used_pct": float(_sh_t.get("adr_used_pct", 0.0) or 0.0),
                         "dealing_range_pct": float(_sh_t.get("dealing_range_pct", 50.0) or 50.0),
+                        "h1_structure": _htf_state.get("h1_structure"),
                     },
                 )
 
@@ -2091,7 +2136,7 @@ class LiveIntervalScheduler:
                         circuit_breaker_checker=self._check_daily_drawdown_circuit_breaker,
                         cooldown_checker=self._check_post_exit_cooldown,
                         portfolio_cap_checker=self._check_portfolio_and_correlation_caps,
-                        min_atr_mult_override=float(sess_compat.get("min_atr_mult", 1.2)),
+                        min_atr_mult_override=float(sess_by_mode[mode].get("min_atr_mult", 1.2)),
                     )
                     if not gate_res.allowed:
                         logger.warning(f"GateChain ({gate_res.gate_name}) rejected setup on {symbol}: {gate_res.primary_reason}")
@@ -2816,6 +2861,7 @@ class LiveIntervalScheduler:
                 context={
                     "adr_used_pct": float(plan_meta.get("adr_used_pct", 0.0) or 0.0),
                     "dealing_range_pct": float(plan_meta.get("dealing_range_pct", 50.0) or 50.0),
+                    "h1_structure": plan_meta.get("h1_structure"),
                 },
             )
             gate_res = gate_chain.evaluate(

@@ -157,9 +157,9 @@ def test_phase2_duplicate_signals_consecutive_bars_and_target_precedence():
         score=0.75,
     )
     m15_targets = {
-        "has_valid_target": True,
+        "valid_target": True,
         "entry": 1.0800,
-        "sl_candidate": 1.0785,
+        "candidate_sl": 1.0785,
         "candidate_tp1": 1.0825,
         "candidate_tp2": 1.0850,
     }
@@ -448,8 +448,8 @@ def test_phase2_correlated_usd_stacking_and_open_risk_caps():
 def test_phase2_deterministic_fallback_when_gemini_off():
     """Deterministic fallback generates valid candidate with zero Gemini calls when HTF+M15 valid."""
     sh_targets = {
-        "has_valid_target": True,
-        "sl_candidate": 2640.0,
+        "valid_target": True,
+        "candidate_sl": 2640.0,
         "candidate_tp1": 2665.0,
         "candidate_tp2": 2675.0,
         "adr_used_pct": 35.0,

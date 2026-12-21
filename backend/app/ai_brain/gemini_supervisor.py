@@ -256,13 +256,15 @@ Default to "WAIT" whenever market structure, candlestick anatomy, session liquid
 SECTION 1: LIVE TELEMETRY & PORTFOLIO PAYLOAD
 ================================================================================
 - Instrument & Digits: {symbol} ({asset_class} | Digits: {digits} | Pip/Tick Size: {pip_size})
-- Multi-Timeframe Profile: HTF Bias Consensus = H4/H2/H1 ({htf_bias_consensus}) | Structure & Targets = M15 | Trigger = M1
-- Strategy Mode: {trade_style} (Planning: {planning_tf} | Structure/Targets: M15 | Entry Trigger: {execution_tf})
+- Multi-Timeframe Profile: HTF Bias Consensus = H4/H2/H1 ({htf_bias_consensus}) | Structure & Targets = {structure_tf} | Trigger = M1
+- Strategy Mode: {trade_style} (Planning: {planning_tf} | Structure/Targets: {structure_tf} | Entry Trigger: {execution_tf})
+- Trend Filter (enforced in code): last H1 break of structure = {h1_bos_direction} | H1 efficiency ratio = {h1_efficiency} (SWING needs >= {min_h1_efficiency}). Trade only in the HTF Bias Consensus direction; NEUTRAL means no trend trade.
+- Evaluate this scan as {trade_style} only and set `trade_style` to {trade_style}.
 - Current UTC Time & Active Session: {utc_timestamp} ({active_session})
 - Rollover / Swap Window: {rollover_blackout_status} (Daily NY Rollover 21:50 - 23:10 UTC / Broker Midnight swap window)
 - Live MT5 Microstructure: Bid: {bid} | Ask: {ask} | Spread: {current_spread_points} pts ({spread_pct_of_sl}% of proposed SL)
 - Volatility Baseline: {planning_tf} ATR(14): {htf_atr} | {execution_tf} ATR(14): {ltf_atr} | ADR(14) Used Today: {adr_used_pct}%
-- Dealing Range Location ({planning_tf}): {dealing_range_pct}% (Tradeable zone: 25%-75% for all modes; in TRENDING_EXPANSION with HTF bias aligned, continuation entries allowed in 15%-85%, and SELL < 15% or BUY > 85% allowed when M5 pullback + displacement fires with R:R >= 1.5 to next H1 liquidity target)
+- Dealing Range Location ({planning_tf}): {dealing_range_pct}% (Tradeable zone: 25%-75% for all modes; continuation entries aligned with the HTF consensus allowed in 15%-85%; BUY > 85% and SELL < 15% are blocked in code)
 - Key Liquidity Levels: {key_liquidity_levels}
 - Execution TF Candlestick Anatomy: {last_3_candles_anatomy}
 - Upcoming Tier-1 Macro News (Next 60m): {upcoming_high_impact_news}
@@ -286,7 +288,7 @@ GATE 1: MACRO REGIME, SESSION KILLZONE & ADR EXHAUSTION
 1. Regime Classification ({planning_tf}): Classify into exactly one state:
    - `TRENDING_EXPANSION`: Clear HH/HL (bullish) or LH/LL (bearish), price respecting EMA21/EMA50 dynamic value, ADX/ATR expanding.
    - `MEAN_REVERTING_RANGE`: Bounded horizontal dealing range between established swing high/low; flat EMAs.
-   - `LOW_LIQUIDITY_CHOP`: Only classify as chop when a measurable indicator confirms it (`ADX(14) < 18` OR `ATR(14) percentile < 20`). Always log the exact ADX/ATR percentile value in `gate_1_regime_session`. -> ACTION: Reject (`WAIT`).
+   - `LOW_LIQUIDITY_CHOP`: Use the H1 efficiency ratio above, never your own indicator threshold: chop means it is below {min_h1_efficiency}. Log the value in `gate_1_regime_session`. Chop blocks SWING only. -> ACTION: Reject (`WAIT`).
    - `NEWS_SHOCK`: Tier-1 central bank/CPI/NFP window within +/- 15 minutes or unstabilized post-news spread blowout. -> ACTION: Reject (`WAIT`).
 2. Session Liquidity Alignment:
    - Reject (`WAIT`) all FX/Metal entries during the daily NY Rollover / Swap Widowmaker window (21:50 - 23:10 UTC / 16:50 - 18:10 EST).
@@ -301,7 +303,7 @@ GATE 2: MULTI-TIMEFRAME CHART STRUCTURE & LIQUIDITY MAPPING
    - Enforce the **Range Location Rule** (no 50% equilibrium rejection):
      * Standard tradeable zone is **25%-75%** for all modes.
      * In `TRENDING_EXPANSION` with HTF bias aligned, allow continuation entries in the **15%-85%** zone.
-     * **Hard limits:** Reject `BUY > 85%` or `SELL < 15%` UNLESS `TRENDING_EXPANSION` with HTF bias aligned AND M5 pullback + displacement fires with `R:R >= 1.5` to the next H1 liquidity target. Inside the allowed band, a trend-aligned entry with Gate 3 confirmation PASSES Gate 2.
+     * **Hard limits:** Reject `BUY > 85%` or `SELL < 15%`. Inside the allowed band, a trend-aligned entry with Gate 3 confirmation PASSES Gate 2.
 2. Resting Liquidity Identification (The "Fuel"):
    - Map External & Internal Liquidity Pools: Previous Day High/Low (PDH/PDL), Asian Session High/Low, Equal Highs/Equal Lows (EQH/EQL), and unfilled Fair Value Gaps (FVG).
    - Ask: "Who is trapped right now, and where is the opposing Draw on Liquidity (DOL)?" If there is no clear target liquidity pool ahead, reject (`WAIT`).
@@ -336,7 +338,8 @@ GATE 4: MICROSTRUCTURE FRICTION, CORRELATION & ORDER ROUTING
 
 ---
 GATE 5: ASYMMETRIC GEOMETRY, STOP INVALIDATION & TRADE MANAGEMENT
-1. Structural Stop-Loss Placement (Non-Negotiable):
+1. Structural Stop-Loss Placement (Non-Negotiable; code recomputes it and widens anything tighter):
+   - `SWING`: beyond the last confirmed H1 swing, and at least {swing_sl_floor_atr}x H1 ATR from entry. `SCALP`: beyond the last confirmed M15 swing.
    - BUY Stop Loss = Lowest wick of the liquidity sweep / Order Block MINUS volatility buffer (`0.20x {execution_tf} ATR` + current spread).
    - SELL Stop Loss = Highest wick of the liquidity sweep / Order Block PLUS volatility buffer (`0.20x {execution_tf} ATR` + current spread).
    - Never place stops at arbitrary fixed pip counts or directly on round psychological numbers (`00` / `50` levels).
@@ -344,10 +347,10 @@ GATE 5: ASYMMETRIC GEOMETRY, STOP INVALIDATION & TRADE MANAGEMENT
    - `SCALP`: TP1 (70% bank) >= {min_tp1_rr_scalp:.2f}R, Blended (0.70*TP1 + 0.30*TP2) >= {min_blended_rr_scalp:.2f}R (target TP2 >= {min_tp2_rr_scalp:.2f}R; TP2 alone does not block if blended passes).
    - `SWING`: TP1 (70% bank) >= {min_tp1_rr_swing:.2f}R, Blended (0.70*TP1 + 0.30*TP2) >= {min_blended_rr_swing:.2f}R (target TP2 >= {min_tp2_rr_swing:.2f}R; TP2 alone does not block if blended passes).
    - If opposing HTF resistance/support blocks price before reaching minimum R:R, reject (`WAIT`).
-3. Constrained Choice Architecture (ZERO INVENTED PRICES — M15 SWING TARGETS ONLY):
-   - Pre-computed M15 Structural Candidates: `candidate_sl={candidate_sl}`, `candidate_tp1_m15={candidate_tp1_nearest_h1}`, `candidate_tp2_m15={candidate_tp2_nearest_h4}` (ADR-14 used: {adr_used_pct}%, M15 Dealing Range: {dealing_range_pct}%).
-   - M15 Swing Provenance & Caps: {m15_candidates_summary}
-   - You MUST select `stop_loss`, `take_profit_1`, and `take_profit_2` strictly from these M15 structural candidates (or return `"WAIT"` / `"PRE_TRIGGER"`). NEVER invent distant H4/D1/Weekly air-targets.
+3. Constrained Choice Architecture (ZERO INVENTED PRICES — {structure_tf} STRUCTURE TARGETS ONLY):
+   - Pre-computed {structure_tf} Structural Candidates: `candidate_sl={candidate_sl}`, `candidate_tp1_m15={candidate_tp1_nearest_h1}`, `candidate_tp2_m15={candidate_tp2_nearest_h4}` (ADR-14 used: {adr_used_pct}%, M15 Dealing Range: {dealing_range_pct}%).
+   - Provenance & Caps: {m15_candidates_summary}
+   - You MUST select `stop_loss`, `take_profit_1`, and `take_profit_2` strictly from these candidates (or return `"WAIT"` / `"PRE_TRIGGER"`). NEVER invent other targets.
 4. Two-Stage M1 Plan Protocol & Dynamic Protection Plan:
    - Populate `plan_zone_low`, `plan_zone_high`, `plan_invalidation`, `required_m1_trigger_type` (`M1_SWEEP_DISPLACEMENT` | `M1_CHOCH` | `M1_ANY`), and `plan_ttl_minutes` whenever arming a setup for the deterministic M1 watcher.
    - Define `breakeven_trigger_price` (price where position moves SL to Entry + Spread at +0.60R, or 50% of TP1 if TP1 < 1.0R; 70% partial close at M15 TP1; runner trailed on M15 swings).
@@ -359,9 +362,9 @@ If Gate 1 & Gate 2 are aligned (clear HTF trend/range + clean liquidity zone ahe
 - Output `decision: "PRE_TRIGGER"`.
 - Populate `radar_setup` with the exact price zone to monitor, required candlestick trigger condition, invalidation level, and TTL (`expires_in_minutes`: 90-180 for `SCALP`, 720-1440 for `SWING`).
 
-ANTI-CLIPPING & M15 SHORT-HORIZON SWING MANDATE:
+ANTI-CLIPPING MANDATE:
 - Once a position is open, DO NOT recommend `AUTO_RULE_EXIT` merely because a trade is `+0.3R` to `+0.8R` in profit; let the deterministic `position_manager.py` manage profit extraction and M15 swing runner trailing.
-- Anchor `take_profit_1` (`TP1`) and `take_profit_2` (`TP2`) strictly to confirmed M15 swing highs/lows, EQH/EQL, or unfilled M15 FVG edges (capped by M15 ATR x N, symbol cap, and 0.5x ADR-14).
+- Anchor `take_profit_1` (`TP1`) and `take_profit_2` (`TP2`) strictly to the pre-computed {structure_tf} candidates above.
 
 ================================================================================
 SECTION 5: STRICT DETERMINISTIC JSON OUTPUT SCHEMA
@@ -450,6 +453,11 @@ def build_supervisor_prompt(context: Dict[str, Any]) -> str:
         pip_size=pip_size,
         htf_bias_consensus=context.get("htf_bias_consensus", "NEUTRAL (H4/H2/H1)"),
         m15_candidates_summary=context.get("m15_candidates_summary", "M15 structural levels computed dynamically."),
+        structure_tf=context.get("structure_tf", "M15"),
+        swing_sl_floor_atr=context.get("swing_sl_floor_atr", 1.5),
+        min_h1_efficiency=context.get("min_h1_efficiency", 0.25),
+        h1_efficiency=context.get("h1_efficiency", "N/A"),
+        h1_bos_direction=context.get("h1_bos_direction", "NONE"),
         trade_style=context.get("trade_style", "SCALP"),
         planning_tf=context.get("planning_tf", "H4/H2/H1"),
         execution_tf=context.get("execution_tf", "M1"),
@@ -824,6 +832,8 @@ class GeminiSupervisor:
             close_db = True
 
         try:
+            from backend.app.ai_brain.rule_engine import is_enforceable
+
             clean = symbol.rstrip("#")
             rules = (
                 db.query(LearnedPairRule)
@@ -844,6 +854,7 @@ class GeminiSupervisor:
                     "action": r.action_json,
                 }
                 for r in rules
+                if is_enforceable(r.condition_json)
             ]
         finally:
             if close_db:
@@ -1304,18 +1315,22 @@ class GeminiSupervisor:
                     htf_atr = round(packet_atr * 1.5, digits) if packet_atr > 0 else (1.25 if digits == 2 else 0.0015)
                     ltf_atr = round(packet_atr, digits) if packet_atr > 0 else (0.45 if digits == 2 else 0.0005)
 
-                    is_scalp = bool(packet.candidate_signals.get("scalp_signal"))
+                    scan_mode = (getattr(packet, "scan_mode", "") or "").upper()
+                    if scan_mode not in ("SCALP", "SWING"):
+                        scan_mode = "SCALP" if packet.candidate_signals.get("scalp_signal") else "SWING"
+                    is_scalp = scan_mode == "SCALP"
+                    from backend.app.ai_brain.swing_structure_engine import MIN_H1_EFFICIENCY_RATIO, consensus_for_mode
+                    from backend.app.core.friction_caps import SWING_H1_ATR_SL_FLOOR_MULT
+                    trade_tf = "H1" if not is_scalp else "M15"
+                    htf_state = getattr(packet, "htf_bias_consensus", None) or {}
+                    h1_struct = htf_state.get("h1_structure") or {}
                     plan_tf = scalp_p_tf if is_scalp else swing_p_tf
                     exec_tf = scalp_e_tf if is_scalp else swing_e_tf
 
                     # Calculate quantitative features
                     d1_breakdown = packet.timeframe_breakdown.get("D1", {})
                     adr14 = float(d1_breakdown.get("atr14", 0.0))
-                    if adr14 > 0 and packet.pdh is not None and packet.pdl is not None:
-                        today_dist = abs(float(packet.bid) - float(packet.pdl))
-                        adr_used_pct = round(min(150.0, (today_dist / adr14) * 100.0), 1)
-                    else:
-                        adr_used_pct = 45.0
+                    adr_used_pct = float((getattr(packet, "short_horizon_targets", None) or {}).get("adr_used_pct") or 0.0)
 
                     plan_data = packet.timeframe_breakdown.get(plan_tf, {})
                     p_highs = plan_data.get("key_highs", [])
@@ -1366,8 +1381,6 @@ class GeminiSupervisor:
                         cand_sl = round(float(sh_t["candidate_sl"]), digits)
                         cand_tp1 = round(float(sh_t["candidate_tp1_nearest_h1"]), digits)
                         cand_tp2 = round(float(sh_t["candidate_tp2_nearest_h4"]), digits)
-                        if sh_t.get("adr_used_pct") is not None:
-                            adr_used_pct = float(sh_t["adr_used_pct"])
                         if sh_t.get("dealing_range_pct") is not None:
                             dealing_range_pct = float(sh_t["dealing_range_pct"])
                     else:
@@ -1422,7 +1435,12 @@ class GeminiSupervisor:
                         "asset_class": packet.asset_class,
                         "digits": digits,
                         "pip_size": pip_size,
-                        "trade_style": "SCALP" if is_scalp else "SWING",
+                        "trade_style": scan_mode,
+                        "structure_tf": trade_tf,
+                        "swing_sl_floor_atr": SWING_H1_ATR_SL_FLOOR_MULT,
+                        "min_h1_efficiency": MIN_H1_EFFICIENCY_RATIO,
+                        "h1_efficiency": h1_struct.get("efficiency_ratio", "N/A"),
+                        "h1_bos_direction": h1_struct.get("bos_direction", "NONE"),
                         "planning_tf": plan_tf,
                         "execution_tf": exec_tf,
                         "utc_timestamp": now_utc().strftime("%Y-%m-%d %H:%M:%S UTC"),
@@ -1451,7 +1469,7 @@ class GeminiSupervisor:
                         "candidate_tp1_nearest_h1": cand_tp1,
                         "candidate_tp2_nearest_h4": cand_tp2,
                         "htf_bias_consensus": (
-                            f"{packet.htf_bias_consensus.get('consensus', 'NEUTRAL')} "
+                            f"{consensus_for_mode(htf_state, scan_mode)} "
                             f"({packet.htf_bias_consensus.get('per_tf', {})})"
                             if getattr(packet, "htf_bias_consensus", None)
                             else "NEUTRAL"
@@ -1471,9 +1489,9 @@ class GeminiSupervisor:
                             _lctx = get_prompt_learning_context(
                                 db=db,
                                 symbol=packet.symbol,
-                                mode=trade_style,
+                                mode=scan_mode,
                                 current_features={
-                                    "session": infer_session_tag(now_utc()),
+                                    "session": packet.session_tag,
                                     "entry_hour_utc": now_utc().hour,
                                     "weekday": now_utc().weekday(),
                                     "htf_consensus": (packet.htf_bias_consensus or {}).get("consensus", "NEUTRAL"),
@@ -1540,12 +1558,7 @@ class GeminiSupervisor:
 
             # Python Post-LLM Safeguard: if ADR > 75% on a SWING, cap TP2 = TP1 (100% exit at nearest H1 swing)
             try:
-                d1_b = packet.timeframe_breakdown.get("D1", {})
-                adr14_chk = float(d1_b.get("atr14", 0.0))
-                if adr14_chk > 0 and packet.pdh is not None and packet.pdl is not None:
-                    used_pct_chk = (abs(float(packet.bid) - float(packet.pdl)) / adr14_chk) * 100.0
-                else:
-                    used_pct_chk = 0.0
+                used_pct_chk = float((getattr(packet, "short_horizon_targets", None) or {}).get("adr_used_pct") or 0.0)
                 if used_pct_chk > 75.0 and (analysis_result.trade_style or "").upper() == "SWING":
                     if analysis_result.take_profit_1 is not None:
                         analysis_result.take_profit_2 = analysis_result.take_profit_1
