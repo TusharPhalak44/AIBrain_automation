@@ -5,7 +5,7 @@
 - The losing streak came from real faults: trades taken against or without a trend, swing stops inside normal noise, repeat entries at a level that had just failed, and scalps starved by the scan order. These are fixed.
 - **The replay does not show that the system is now profitable.** Over 200 days and 7 pairs, both the old and the new rules lose slightly after costs, and the difference between them is within noise. On the last 92 days the new SWING rules did *worse* than the old ones.
 - BTCUSD# SCALP made money in every replay window. So did GOLD# SWING, but on only 13 trades in 200 days. Neither is statistically proven. ETHUSD# and EURUSD# lost in every window tested, in both modes.
-- Trading is still `HALTED` by the losing-streak kill switch. Nothing here lifts it.
+- With the owner's approval, trading resumed in `AUTO` on the demo account on 21 Dec at 10:08 IST. See "Resuming".
 
 ## The trades from the report
 
@@ -51,7 +51,7 @@ R:R minimums were already in one place (`risk_engine.py`: blended 1.20 scalp, 1.
 
 Also added: the re-entry guard (`reentry_guard.py`). After a loss, the same pair and direction needs a fresh H1 break of structure (24 h at most), and two losses end the day for a pair.
 
-Left alone on purpose: the exit ladder (alternatives tested the same), risk %, lot caps, drawdown limits and the kill switch.
+Left alone on purpose: the exit ladder (alternatives tested the same), risk %, lot caps and drawdown limits.
 
 Checked and found correct: the settings form saves and loads the same fields; per-trade risk is the lower of the pair and account setting; the one-position lock treats `BTCUSD` and `BTCUSD#` as the same pair (the old failing test was wrong, not the lock).
 
@@ -93,16 +93,22 @@ Last 92 days (20 Sep - 21 Dec), old then new:
 
 Reading it: scalps lose less mainly because there are fewer of them; the result per trade is unchanged. Swings are a wash. The chop filter is SWING-only because on scalps it removed trades without improving them.
 
+## Resuming (approved by the owner, 21 Dec)
+
+- The losing-streak stop used to count the last closed trades whatever happened since, so leaving `HALTED` halted again at once. It now counts only losses closed after the operator leaves `HALTED` (`risk_governor_state.loss_streak_reset_at_utc`). The limit (4), the 4-hour pause and all drawdown locks are unchanged, and a pause already earned still runs out. The daily four-stop-loss breaker uses the same count.
+- Switching between modes without a halt does not reset the count.
+- ETHUSD# and EURUSD# turned off. Old values, both pairs: `enabled=1, scalp_enabled=1, swing_enabled=1`. New: all 0.
+- Backend restarted on commit `13045d5` with no open trades; the broker reports the account as demo.
+- First 24 minutes in `AUTO` (10:08-10:32 IST): no errors, no re-halt, no new plans or trades. Both modes were scanned; the mode was recomputed from live bars because the log does not name it. One full AI decision, an AUDUSD# SWING WAIT for lack of trend.
+
 ## Remaining risks
 
 1. **No proven edge.** Gemini's choice of trades is not in the replay, so only live demo results can show whether it adds anything.
-2. **The kill switch cannot be resumed as it stands.** It counts the last four closed trades. They stay losses until a new trade wins, so switching to AUTO halts again on the next check, even after the 4-hour pause. Changing that is the owner's decision.
-3. The running backend still has the old code until it is restarted.
-4. Pair choice matters more than these rules. Results by pair are above.
+2. Pair choice matters more than these rules. Results by pair are above.
 
 ## Tests
 
-- Before: 419 passed, 1 expected failure. After: 441 passed, 0 failed (full suite on the final backend code). The new tests include a full scan that arms a plan in each mode.
+- Before: 419 passed, 1 expected failure. After: 444 passed, 0 failed (full suite, including the resume fix). The new tests include a full scan that arms a plan in each mode.
 - One older test (`test_v4_phase1_ssot.py`, plan dispatch) fails if it runs straight after `test_short_swing_and_pnl_reset.py`, because that file leaves an open GOLD# row in the test database. It passes in the normal order.
 - Front end: type check and `npm --prefix frontend run build` succeed. The risk screen fix was not click-tested in a browser.
 - On the last 14 days of bars for 7 pairs, scans with a tradeable setup split 537 SCALP / 562 SWING.
