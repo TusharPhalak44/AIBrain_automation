@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
 import {
   ShieldAlert,
   Sliders,
@@ -63,6 +63,9 @@ export const RiskPairSettingsTab: React.FC<RiskPairSettingsTabProps> = ({
     return initial;
   });
 
+  // Pairs with unsaved edits: the background refresh must not undo them, and Save sends only these
+  const dirtyPairs = useRef<Set<string>>(new Set());
+
   // Fetch live guardrails, settings & scheduler status
   const fetchTelemetry = useCallback(async () => {
     try {
@@ -79,7 +82,7 @@ export const RiskPairSettingsTab: React.FC<RiskPairSettingsTabProps> = ({
         setPairConfigs((prev) => {
           const updated = { ...prev };
           schedRes.pairs.forEach((p: any) => {
-            if (p?.symbol && updated[p.symbol]) {
+            if (p?.symbol && updated[p.symbol] && !dirtyPairs.current.has(p.symbol)) {
               updated[p.symbol] = {
                 ...updated[p.symbol],
                 enabled: p.enabled ?? updated[p.symbol].enabled,
@@ -93,7 +96,7 @@ export const RiskPairSettingsTab: React.FC<RiskPairSettingsTabProps> = ({
         setPairConfigs((prev) => {
           const updated = { ...prev };
           Object.keys(schedRes.pair_configs).forEach((sym) => {
-            if (updated[sym]) {
+            if (updated[sym] && !dirtyPairs.current.has(sym)) {
               updated[sym] = {
                 ...updated[sym],
                 ...schedRes.pair_configs[sym],
@@ -154,6 +157,7 @@ export const RiskPairSettingsTab: React.FC<RiskPairSettingsTabProps> = ({
 
   // Toggle single pair scanning
   const handleTogglePair = (symbol: string) => {
+    dirtyPairs.current.add(symbol);
     setPairConfigs((prev) => ({
       ...prev,
       [symbol]: {
@@ -165,6 +169,7 @@ export const RiskPairSettingsTab: React.FC<RiskPairSettingsTabProps> = ({
 
   // Update max spread for pair
   const handleSpreadChange = (symbol: string, val: number) => {
+    dirtyPairs.current.add(symbol);
     setPairConfigs((prev) => ({
       ...prev,
       [symbol]: {
@@ -176,6 +181,7 @@ export const RiskPairSettingsTab: React.FC<RiskPairSettingsTabProps> = ({
 
   // Enable/Disable All
   const handleSetAllPairs = (enableState: boolean) => {
+    Object.keys(pairConfigs).forEach((sym) => dirtyPairs.current.add(sym));
     setPairConfigs((prev) => {
       const next: Record<string, PairConfigState> = {};
       Object.keys(prev).forEach((sym) => {
@@ -191,17 +197,22 @@ export const RiskPairSettingsTab: React.FC<RiskPairSettingsTabProps> = ({
 
   // Save pair matrix
   const handleSavePairMatrix = async () => {
+    const edited = [...dirtyPairs.current];
+    if (edited.length === 0) {
+      toast.info("Nothing to Save", "No pair settings were changed.");
+      return;
+    }
     setIsSavingPairs(true);
     try {
       const enabledMap: Record<string, boolean> = {};
-      Object.keys(pairConfigs).forEach((s) => {
+      const configs: Record<string, PairConfigState> = {};
+      edited.forEach((s) => {
         enabledMap[s] = pairConfigs[s].enabled;
+        configs[s] = pairConfigs[s];
       });
-      await api.ai.updateScannerConfig({
-        pair_enabled_map: enabledMap,
-        pair_configs: pairConfigs,
-      });
-      toast.success("Pair Settings Saved", "14-pair universe rules and spread caps persisted.");
+      await api.ai.updateScannerConfig({ pair_enabled_map: enabledMap, pair_configs: configs });
+      dirtyPairs.current.clear();
+      toast.success("Pair Settings Saved", `Saved: ${edited.join(", ")}.`);
     } catch (err: any) {
       toast.error("Save Failed", err.message || String(err));
     } finally {
