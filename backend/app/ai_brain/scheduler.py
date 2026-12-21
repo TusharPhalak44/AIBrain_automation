@@ -1334,7 +1334,8 @@ class LiveIntervalScheduler:
                 m: check_session_compatibility(symbol, mode=m, ref_time_utc=now) for m in ("SWING", "SCALP")
             }
             sess_compat = sess_by_mode[check_mode]
-            if not bypass_circuit_breaker:
+            # A manual scan may look at a paused session, never at a pair no order can ever pass for
+            if not bypass_circuit_breaker or sess_compat.get("disabled"):
                 scan_modes = [m for m in scan_modes if sess_by_mode[m].get("allowed", True)]
             if not scan_modes:
                 if symbol in self.pair_schedules:

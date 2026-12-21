@@ -240,11 +240,15 @@ def get_upcoming_setups(db: Session = Depends(get_db)):
             "staged_at_ist": to_ist_str(t.opened_at_utc),
         })
 
+    from backend.app.core.instruments import check_session_compatibility
+
     # 2. Watchlist Radar (Latest Gemini Analysis Reports with upcoming setups)
     pairs = db.query(TradingPairBot).filter_by(enabled=True).all()
     watchlist = []
 
     for p in pairs:
+        if check_session_compatibility(p.symbol).get("disabled"):
+            continue  # its last report is stale: the pair is never scanned or traded
         latest_rep = (
             db.query(GeminiAnalysisReport)
             .filter_by(account_type=active_type, symbol=p.symbol)
@@ -333,7 +337,6 @@ def get_upcoming_setups(db: Session = Depends(get_db)):
 
             proximity = int(max(0, min(100, 100 - (abs(dist_pts) * 2)))) if in_zone else max(10, min(95, 100 - abs(dist_pts)))
 
-            from backend.app.core.instruments import check_session_compatibility
             sess_info = check_session_compatibility(p.symbol, mode=style)
 
             watchlist.append({

@@ -126,3 +126,24 @@ def test_current_epoch_leaves_out_old_cancelled_rows(db_session):
     assert {t.position_id for t in q.filter(epoch_trade_filter(reset))} == {886012, 886013, 886014}
     q.delete(synchronize_session=False)
     db_session.commit()
+
+
+@pytest.mark.asyncio
+async def test_disabled_pair_is_not_scanned_even_by_hand(db_session, monkeypatch):
+    from backend.app.ai_brain import scheduler as sched_mod
+    from backend.app.db.models import TradingPairBot
+
+    async def boom(*a, **k):
+        raise AssertionError("BRENTCash# must never reach packet building or Gemini")
+
+    async def no_bars(*a, **k):
+        return None
+
+    monkeypatch.setattr(sched_mod.market_packet_compiler, "compile_market_packet", boom)
+    monkeypatch.setattr(sched_mod.market_packet_compiler, "fetch_timeframe_bars", no_bars)
+    monkeypatch.setattr(sched_mod, "is_symbol_trading_open", lambda *a, **k: True)
+    pair = db_session.query(TradingPairBot).filter_by(symbol="BRENTCash#").one()
+    pair.enabled = pair.scalp_enabled = pair.swing_enabled = True
+    db_session.commit()
+    sched = sched_mod.LiveIntervalScheduler()
+    assert await sched.execute_pair_scan("BRENTCash#", db=db_session, bypass_circuit_breaker=True) is None

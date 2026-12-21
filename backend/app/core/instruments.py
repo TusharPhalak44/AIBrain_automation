@@ -837,6 +837,7 @@ def check_session_compatibility(
             "status_label": "DISABLED · CORRELATION CAP",
             "reason": f"{canon} is disabled by default (redundant crude correlation & wider spread).",
             "min_atr_mult": 1.2,
+            "disabled": True,
         }
 
     min_atr = float(cfg.get("min_atr_mult", 1.2))
