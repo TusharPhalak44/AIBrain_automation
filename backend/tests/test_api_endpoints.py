@@ -152,3 +152,10 @@ def test_max_risk_per_trade_can_be_changed_within_limits(client):
         assert client.get("/api/settings").json()["max_dollar_risk_per_trade"] == 80
     finally:
         client.post("/api/settings", json={"max_dollar_risk_per_trade": before})
+
+
+def test_historical_news_rejects_bad_dates_clearly(client):
+    bad = client.get("/api/data/news/historical", params={"start_utc": "abc", "end_utc": "def"})
+    assert bad.status_code == 422
+    ok = client.get("/api/data/news/historical", params={"start_utc": "2026-12-01", "end_utc": "2026-12-02"})
+    assert ok.status_code == 200 and "events" in ok.json()

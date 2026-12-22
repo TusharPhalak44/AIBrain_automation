@@ -143,8 +143,11 @@ def query_historical_news(
     """Query historical Tier-1 macro news events overlapping [start_utc, end_utc]."""
     import pandas as pd
 
-    s_dt = pd.to_datetime(start_utc, utc=True).to_pydatetime()
-    e_dt = pd.to_datetime(end_utc, utc=True).to_pydatetime()
+    try:
+        s_dt = pd.to_datetime(start_utc, utc=True).to_pydatetime()
+        e_dt = pd.to_datetime(end_utc, utc=True).to_pydatetime()
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=422, detail=f"start_utc and end_utc must be dates: {exc}")
     events = news_guard.load_historical_events(db, s_dt, e_dt, symbol=symbol)
     for ev in events:
         if isinstance(ev.get("event_time_utc"), datetime):

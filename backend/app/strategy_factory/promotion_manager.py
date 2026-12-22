@@ -902,6 +902,8 @@ class PromotionManager:
             spread_points=int(spread_points),
             m15_atr_14=float(m15_atr_14),
             htf_consensus=htf_bias_consensus,
+            # The counter-trend gate reads htf_bias; left unset it is NEUTRAL_WAIT and blocks every Lab signal
+            htf_bias=htf_bias_consensus,
             risk_pct=eff_risk_pct,
             account_type=active_acc,
             source=f"FACTORY_{status}",

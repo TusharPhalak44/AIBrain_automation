@@ -34,8 +34,14 @@
 - Pausing or retiring a strategy did not stop it from sending orders.
 - An idea tested on one market was refused as a duplicate on every other market.
 - Factory stage 4 judged each candidate on another candidate's plan rejections.
+- Every Lab signal was refused with `BLOCKED_HTF_COUNTER_TREND`: the dispatch step never handed the trend to that check,
+  so it always read "neutral". No Lab strategy could trade before 23 Dec 2026.
+  `test_lab_signal_becomes_a_recorded_demo_trade` covers the path from signal to recorded trade.
 
 ## Known limit
+
+Live orders must follow a clear H4/H1 trend. The factory backtest only applies the trend filter a strategy asks for, so a
+strategy without one trades less often live than in its backtest.
 
 The minimum gold and silver lot can risk more than the account's risk setting allows. The lot sizer then refuses the
 order (`RISK_REJECTED`), and the strategy card shows "Too large for your account right now".

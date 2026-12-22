@@ -27,6 +27,16 @@ import { api } from "../../services/api";
 import { useToast } from "../Toast";
 import { PnlEpochBar } from "../common/PnlEpochBar";
 
+const openedBy = (t: any): { kind: string; label: string } => t.opened_by || { kind: "UNKNOWN", label: "Not recorded" };
+
+const OPENER_GROUPS: { kind: string; label: string }[] = [
+  { kind: "AI_SCAN", label: "AI market scan" },
+  { kind: "AI_LAB", label: "AI Lab strategies" },
+  { kind: "SAVED_STRATEGY", label: "Saved strategies" },
+  { kind: "MANUAL", label: "Manual" },
+  { kind: "UNKNOWN", label: "Not recorded" },
+];
+
 interface TradeBookTabProps {
   accountType?: string;
   openPositionsCount?: number;
@@ -514,6 +524,24 @@ export const TradeBookTab: React.FC<TradeBookTabProps> = ({
         </div>
       </div>
 
+      {/* Closed trades and result per opener; the two AI groups always show, even at zero */}
+      <div className="flex flex-wrap items-center gap-2 text-xs">
+        <span className="text-slate-400">Closed trades opened by:</span>
+        {OPENER_GROUPS.map((g) => {
+          const rows = closedTrades.filter((t) => openedBy(t).kind === g.kind);
+          if (rows.length === 0 && g.kind !== "AI_SCAN" && g.kind !== "AI_LAB") return null;
+          const net = rows.reduce((acc, t) => acc + (t.net_pnl || 0), 0);
+          return (
+            <span key={g.kind} className="px-2 py-1 rounded-lg bg-[#0f1623] border border-slate-800 text-slate-200">
+              {g.label}: <b>{rows.length}</b>
+              {rows.length > 0 && (
+                <b className={net >= 0 ? "text-emerald-400" : "text-rose-400"}> {fmtUsd(net, true)}</b>
+              )}
+            </span>
+          );
+        })}
+      </div>
+
       {/* Mobile Card View for Trades (< md, zero horizontal overflow) */}
       <div className="md:hidden space-y-2">
         {isLoading ? (
@@ -545,7 +573,7 @@ export const TradeBookTab: React.FC<TradeBookTabProps> = ({
                     >
                       {t.direction}
                     </span>
-                    <span className="text-[10px] text-slate-400">{t.mode}</span>
+                    <span className="text-[10px] text-slate-400">{t.mode} · {openedBy(t).label}</span>
                   </div>
                   <span className={`font-bold tabular-nums ${pnl >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
                     {fmtUsd(pnl, true)}
@@ -592,6 +620,7 @@ export const TradeBookTab: React.FC<TradeBookTabProps> = ({
                 <th className="p-3">Ticket / ID</th>
                 <th className="p-3">Instrument</th>
                 <th className="p-3">Style</th>
+                <th className="p-3">Opened by</th>
                 <th className="p-3">Type</th>
                 <th className="p-3">Volume</th>
                 <th className="p-3">Entry Price</th>
@@ -605,14 +634,14 @@ export const TradeBookTab: React.FC<TradeBookTabProps> = ({
             <tbody className="divide-y divide-slate-800/40">
               {isLoading ? (
                 <tr>
-                  <td colSpan={11} className="p-8 text-center text-slate-400 font-mono">
+                  <td colSpan={12} className="p-8 text-center text-slate-400 font-mono">
                     <Loader2 className="w-5 h-5 animate-spin mx-auto mb-2 text-cyan-400" />
                     <span>Hydrating Trade History from MySQL...</span>
                   </td>
                 </tr>
               ) : filtered.length === 0 ? (
                 <tr>
-                  <td colSpan={11} className="p-8 text-center text-slate-500 font-mono">
+                  <td colSpan={12} className="p-8 text-center text-slate-500 font-mono">
                     No trades match the selected filter criteria.
                   </td>
                 </tr>
@@ -647,6 +676,7 @@ export const TradeBookTab: React.FC<TradeBookTabProps> = ({
                           {t.mode}
                         </span>
                       </td>
+                      <td className="p-3 font-sans text-[11px] text-slate-200">{openedBy(t).label}</td>
                       <td className="p-3 font-bold">
                         <span
                           className={`text-[10px] px-1.5 py-0.2 rounded ${

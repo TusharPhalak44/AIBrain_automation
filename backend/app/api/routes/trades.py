@@ -10,7 +10,7 @@ from backend.app.core.clock_sync import to_ist_str, now_utc
 from backend.app.core.instruments import resolve_mt5_symbol, get_symbol_spec, format_symbol_price
 from backend.app.core.risk_engine import risk_engine
 from backend.app.core.risk_governor import risk_governor
-from backend.app.db.models import TradeLedger, AppSettings, MT5AccountProfile
+from backend.app.db.models import TradeLedger, AppSettings, MT5AccountProfile, StrategyWallet
 from backend.app.db.epoch_utils import compute_epoch_kpis, epoch_trade_filter, get_pnl_reset_timestamp
 from backend.app.db.session import get_db
 from backend.app.mt5_bridge.connector import mt5_connector
@@ -199,7 +199,23 @@ def _parse_json_safe(raw: Optional[str]) -> Any:
         return None
 
 
-def _serialize_trade(t: TradeLedger) -> Dict[str, Any]:
+def trade_opened_by(t: TradeLedger, lab_names: Optional[Dict[int, str]] = None) -> Dict[str, str]:
+    """Who opened a trade, in plain words: an AI Lab strategy, the main AI scan, a saved strategy, or a person."""
+    source = str(getattr(t, "signal_source", None) or "").upper()
+    combo_id = getattr(t, "combination_id", None)
+    if combo_id is not None or source.startswith("FACTORY_"):
+        name = (lab_names or {}).get(int(combo_id or 0)) or (f"strategy #{combo_id}" if combo_id else "strategy")
+        return {"kind": "AI_LAB", "label": f"AI Lab: {name}"}
+    if source in ("M1_TRIGGER_PLAN", "GEMINI_PLAN"):
+        return {"kind": "AI_SCAN", "label": "AI market scan"}
+    if source == "SANDBOX_STRATEGY":
+        return {"kind": "SAVED_STRATEGY", "label": "Saved strategy"}
+    if str(t.mode or "").upper() == "MANUAL" or "MANUAL" in source:
+        return {"kind": "MANUAL", "label": "Manual"}
+    return {"kind": "UNKNOWN", "label": "Not recorded"}
+
+
+def _serialize_trade(t: TradeLedger, lab_names: Optional[Dict[int, str]] = None) -> Dict[str, Any]:
     strat_ids = _parse_json_safe(getattr(t, "strategy_ids_json", None))
     if not isinstance(strat_ids, list):
         strat_ids = [t.strategy_id] if getattr(t, "strategy_id", None) is not None else []
@@ -229,6 +245,8 @@ def _serialize_trade(t: TradeLedger) -> Dict[str, Any]:
         "strategy_id": getattr(t, "strategy_id", None),
         "strategy_ids": strat_ids,
         "signal_source": getattr(t, "signal_source", None),
+        "combination_id": getattr(t, "combination_id", None),
+        "opened_by": trade_opened_by(t, lab_names),
         "idempotency_key": getattr(t, "idempotency_key", None),
         "arbiter_decision": _parse_json_safe(getattr(t, "arbiter_decision_json", None)),
         "gate_result": _parse_json_safe(getattr(t, "gate_result_json", None)),
@@ -306,7 +324,16 @@ def get_trade_history(
             if len(filtered) >= limit:
                 break
         trades = filtered
-    return [_serialize_trade(t) for t in trades]
+    combo_ids = {int(t.combination_id) for t in trades if t.combination_id is not None}
+    lab_names = (
+        {
+            int(w.combination_id): w.name
+            for w in db.query(StrategyWallet).filter(StrategyWallet.combination_id.in_(combo_ids)).all()
+        }
+        if combo_ids
+        else {}
+    )
+    return [_serialize_trade(t, lab_names) for t in trades]
 
 
 @router.post("/panic-close")

@@ -438,3 +438,90 @@ def test_retest_rotation_gives_every_market_timeframe_and_style_a_turn(db_sessio
         seen.add((sym.upper(), tf, style))
         add(sym, tf, f"[BREAKOUT_RETEST · {style}] x", 100 + n)
     assert len(seen) == 3 * 2 * 4
+
+
+def test_lab_signal_becomes_a_recorded_demo_trade(db_session):
+    """Trial strategy signal -> real gate chain -> real order code -> trade row that names the strategy (fake broker)."""
+    import asyncio
+    from datetime import datetime, timezone
+    from decimal import Decimal
+    from unittest.mock import MagicMock, patch
+
+    from backend.app.api.routes.trades import trade_opened_by
+    from backend.app.db.models import TradeLedger
+    from backend.app.mt5_bridge.connector import mt5_connector
+    from backend.app.mt5_bridge.mt5_actor import mt5_actor
+    from backend.app.strategy_factory.promotion_manager import promotion_manager
+
+    row = _passed_row(db_session, "fulltrade")
+    row.status = "PROBATION"
+    db_session.add(CombinationLifecycle(combination_id=row.combination_id, status="PROBATION"))
+    _settings(db_session, "DEMO", True)
+    st = db_session.query(AppSettings).filter_by(id=1).first()
+    before = (st.execution_mode, st.max_dollar_risk_per_trade)
+    st.execution_mode, st.max_dollar_risk_per_trade = "AUTO", Decimal("50")
+    db_session.commit()
+
+    fake, sent = MagicMock(), []
+    fake.symbol_info.return_value = SimpleNamespace(
+        name="GOLD#", visible=True, digits=2, filling_mode=2, trade_contract_size=100.0, trade_tick_size=0.01,
+        trade_tick_value=1.0, volume_min=0.01, volume_max=100.0, volume_step=0.01, point=0.01, spread=18,
+    )
+    fake.symbol_info_tick.return_value = SimpleNamespace(ask=2650.10, bid=2649.92, time=1_800_000_000)
+    fake.account_info.return_value = SimpleNamespace(equity=10000.0, balance=10000.0)
+    fake.positions_get.return_value = ()
+    fake.orders_get.return_value = ()
+
+    def send(req):
+        sent.append(req)
+        return SimpleNamespace(retcode=10009, order=990077, deal=1, price=req["price"], volume=req["volume"], comment="OK")
+
+    fake.order_send.side_effect = send
+
+    async def direct(fn, *a, **k):
+        return fn(*a, **k)
+
+    try:
+        with (
+            patch.dict("sys.modules", {"MetaTrader5": fake}),
+            patch.object(mt5_connector, "is_connected", True),
+            patch.object(mt5_actor, "run_position", side_effect=direct),
+        ):
+            blocked, neutral, out = (
+                asyncio.run(
+                    promotion_manager.dispatch_combination_signal(
+                        db_session, combination_id=row.combination_id, symbol="GOLD#", direction="BUY",
+                        entry_price=2650.10, sl=2640.10, tp1=2665.10, tp2=2690.10, mode="SCALP", spread_points=18,
+                        htf_bias_consensus=bias, m15_atr_14=5.0, targets=[2665.10, 2690.10], signal_tf="M15",
+                        now_dt=datetime(2026, 12, 8, 14, 0, tzinfo=timezone.utc),
+                    )
+                )
+                for bias in ("BEARISH", "NEUTRAL", "BULLISH")
+            )
+        # The counter-trend gate still blocks against the trend and without one; it only lets the matching trend through
+        assert blocked["status"] == neutral["status"] == "BLOCKED_HTF_COUNTER_TREND"
+        assert out["dispatched"] is True, out
+        assert len(sent) == 1 and sent[0]["volume"] == 0.01 and sent[0]["sl"] == 2640.10 and sent[0]["tp"] == 2690.10
+        trade = db_session.query(TradeLedger).filter_by(position_id=990077).one()
+        assert (trade.status, trade.combination_id, trade.signal_source) == (
+            "OPEN", row.combination_id, "FACTORY_PROBATION",
+        )
+        assert trade_opened_by(trade, {row.combination_id: row.name}) == {"kind": "AI_LAB", "label": "AI Lab: t"}
+    finally:
+        db_session.query(TradeLedger).filter_by(position_id=990077).delete()
+        st.execution_mode, st.max_dollar_risk_per_trade = before
+        db_session.commit()
+
+
+@pytest.mark.parametrize(
+    "source,mode,kind",
+    [
+        ("M1_TRIGGER_PLAN", "SWING", "AI_SCAN"), ("GEMINI_PLAN", "SCALP", "AI_SCAN"),
+        ("SANDBOX_STRATEGY", "SWING", "SAVED_STRATEGY"), ("MANUAL_PORTAL", "SCALP", "MANUAL"),
+        (None, "MANUAL", "MANUAL"), (None, "SCALP", "UNKNOWN"),
+    ],
+)
+def test_trade_opener_labels(source, mode, kind):
+    from backend.app.api.routes.trades import trade_opened_by
+
+    assert trade_opened_by(SimpleNamespace(signal_source=source, combination_id=None, mode=mode))["kind"] == kind
