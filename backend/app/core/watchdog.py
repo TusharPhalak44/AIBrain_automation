@@ -180,6 +180,10 @@ class WatchdogService:
 
                 # Check if position already exists in TradeLedger
                 existing = session.query(TradeLedger).filter_by(position_id=pos_id).first()
+                if existing and str(existing.status or "").upper() == "CLOSED":
+                    # Already closed by the reconciler with full context (R, hooks): never overwrite it
+                    replayed_count += 1
+                    continue
                 if existing:
                     existing.status = "CLOSED"
                     existing.exit_price = deal.get("exit_price")
@@ -225,6 +229,16 @@ class WatchdogService:
             session.rollback()
             logger.error(f"Failed to replay spool into database: {e}")
             return 0
+
+    DB_FAILS_BEFORE_LOST = 2
+
+    def update_db_health(self, ping_ok: bool) -> bool:
+        """Healthy until DB_FAILS_BEFORE_LOST pings in a row fail (one slow ping under load is not an outage)."""
+        if ping_ok:
+            self._db_fail_streak = 0
+            return True
+        self._db_fail_streak = int(getattr(self, "_db_fail_streak", 0) or 0) + 1
+        return self._db_fail_streak < self.DB_FAILS_BEFORE_LOST
 
     async def check_mysql(self) -> bool:
         """Check MySQL responsiveness with a lightweight SELECT 1 query."""
@@ -435,7 +449,7 @@ class WatchdogService:
             try:
                 # 1. Check MySQL
                 prev_db = self.db_healthy
-                self.db_healthy = await self.check_mysql()
+                self.db_healthy = self.update_db_health(await self.check_mysql())
 
                 if not self.db_healthy and prev_db:
                     logger.critical("ALERT: MySQL connection lost! Offline deal spooling engaged.")
