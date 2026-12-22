@@ -17,7 +17,8 @@ RESEARCH_FOCUSES = (FOCUS_ALL, FOCUS_BREAKOUT_RETEST)
 CONFIRMATION_STYLES: Dict[str, Dict[str, Any]] = {
     "PRICE": {
         "label": "Price Only",
-        "hint": "no indicator filters at all (filters=[]); the broken level and its retest are the whole signal",
+        "htf": ("NONE",),  # an H4 filter would make it a copy of TREND
+        "hint": "no indicator filters at all (filters=[]) and htf_filter=NONE; the broken level and its retest are the whole signal",
         "filters": [[]],
     },
     "TREND": {
@@ -64,7 +65,8 @@ def pick_style(attempt_index: int) -> str:
 
 
 def template_count(style: str) -> int:
-    return len(_SHAPES) * len(CONFIRMATION_STYLES[style]["filters"]) * len(_HTF)
+    recipe = CONFIRMATION_STYLES[style]
+    return len(_SHAPES) * len(recipe["filters"]) * len(recipe.get("htf", _HTF))
 
 
 def build_template(symbol: str, timeframe: str, style: str, variant: int = 0) -> Dict[str, Any]:
@@ -74,7 +76,8 @@ def build_template(symbol: str, timeframe: str, style: str, variant: int = 0) ->
     shape = _SHAPES[v % len(_SHAPES)]
     v //= len(_SHAPES)
     filters = recipe["filters"][v % len(recipe["filters"])]
-    htf = _HTF[(v // len(recipe["filters"])) % len(_HTF)]
+    htf_options = recipe.get("htf", _HTF)
+    htf = htf_options[(v // len(recipe["filters"])) % len(htf_options)]
     tf = str(timeframe).upper()
     exit_profile: Dict[str, Any] = {
         "trail_mode": shape["trail"],

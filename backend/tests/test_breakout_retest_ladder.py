@@ -397,3 +397,9 @@ def test_unproven_strategy_keeps_its_trial_label_after_restart(db_session):
     assert row.id not in activate_passed_wallet_strategies(db_session)
     db_session.refresh(row)
     assert row.status == "PROBATION" and _status(db_session, row) == "PROBATION"
+
+
+def test_price_only_style_has_no_trend_filter():
+    for v in range(br.template_count("PRICE")):
+        raw = br.build_template("GOLD#", "H1", "PRICE", v)
+        assert raw["htf_filter"] == "NONE" and raw["filters"] == []
