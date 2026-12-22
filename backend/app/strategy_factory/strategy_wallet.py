@@ -133,6 +133,7 @@ def add_probation_strategy_to_wallet(
         backtest_expectancy_r=Decimal(f"{float(expectancy_r or 0.0):.4f}"),
         backtest_max_dd_pct=Decimal(f"{float(max_dd_pct or 0.0):.4f}"),
         backtest_trades=int(trades or 0),
+        backtest_json=json.dumps(details) if details else None,
         demo_trades=0,
         demo_expectancy_r=Decimal("0.0000"),
         created_at_utc=now,
@@ -247,6 +248,7 @@ def add_passing_strategy_to_wallet(
         backtest_expectancy_r=Decimal(f"{float(expectancy_r or 0.0):.4f}"),
         backtest_max_dd_pct=Decimal(f"{float(max_dd_pct or 0.0):.4f}"),
         backtest_trades=int(trades or 0),
+        backtest_json=json.dumps(details) if details else None,
         demo_trades=0,
         demo_expectancy_r=Decimal("0.0000"),
         created_at_utc=now,
@@ -452,7 +454,7 @@ def estimate_min_lot_risk_usd(row: StrategyWallet) -> Optional[float]:
             return None
         atr_now = float(calc_atr(df, 14).tail(200).median())
         per_price = float(spec.tick_value) / float(spec.tick_size)
-        return round(atr_now * float(rule.get("atr_mult") or 1.5) * per_price * float(spec.min_lot), 2)
+        return round(atr_now * float(rule.get("atr_mult") or 1.5) * per_price * float(spec.volume_min), 2)
     except Exception as exc:
         logger.debug(f"min-lot risk estimate skipped for wallet #{row.id}: {exc}")
         return None

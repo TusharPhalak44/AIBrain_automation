@@ -355,3 +355,33 @@ def test_live_manager_scales_out_and_survives_a_restart(db_session):
         assert fake.sl == 2615.0 and trade.targets_hit == 2
     db_session.delete(trade)
     db_session.commit()
+
+
+@pytest.mark.parametrize("auto,status", [(True, "DEMO_ACTIVE"), (False, "DEMO_PAUSED")])
+def test_wallet_card_keeps_the_backtest_numbers(db_session, auto, status):
+    from backend.app.strategy_factory.strategy_wallet import (
+        add_passing_strategy_to_wallet,
+        add_probation_strategy_to_wallet,
+        list_wallet_entries,
+    )
+
+    details = {"start_balance_usd": 10000.0, "unseen": {"net_pnl_usd": 240.2, "max_dd_pct": 1.0}}
+    common = dict(
+        combination_id=None, proposal_id=None, symbol="GOLD#", timeframe="H1", strategy_id="s", name="n", spec_json="{}",
+        pf=1.5, expectancy_r=0.2, max_dd_pct=1.0, trades=40, details=details,
+    )
+    a = add_passing_strategy_to_wallet(db_session, dsl_hash=f"card_{auto}", auto_demo=auto, **common)
+    b = add_probation_strategy_to_wallet(db_session, dsl_hash=f"trial_{auto}", **common)
+    items = {i["id"]: i for i in list_wallet_entries(db_session)}
+    assert items[a.id]["status"] == status and items[a.id]["demo_enabled"] is auto
+    assert items[a.id]["backtest"] == items[b.id]["backtest"] == details
+
+
+def test_account_fit_uses_the_smallest_order(monkeypatch):
+    from backend.app.data_layer.bar_store import ParquetBarStore
+    from backend.app.strategy_factory import strategy_wallet as sw
+
+    bars = _bars([(2600.0, 2610.0, 2590.0, 2600.0)] * 300)  # ATR = 20
+    monkeypatch.setattr(ParquetBarStore, "load_bars", lambda self, *a, **k: bars)
+    row = SimpleNamespace(id=1, symbol="GOLD#", timeframe="H1", spec_json='{"sl_rule":{"atr_mult":1.5}}')
+    assert sw.estimate_min_lot_risk_usd(row) == pytest.approx(30.0, abs=0.5)  # 0.01 lot x $30 stop
