@@ -412,6 +412,10 @@ def test_retest_rotation_gives_every_market_timeframe_and_style_a_turn(db_sessio
     db_session.query(AIStrategyProposal).filter(
         AIStrategyProposal.selection_reason.like("[BREAKOUT_RETEST%")
     ).delete(synchronize_session=False)
+    # Markets another test marked as short of history today are skipped by design
+    db_session.query(AIStrategyProposal).filter(AIStrategyProposal.status == "INSUFFICIENT_HISTORY").update(
+        {"status": "REJECTED"}, synchronize_session=False
+    )
 
     def add(symbol, tf, reason, n):
         db_session.add(
