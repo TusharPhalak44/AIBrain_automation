@@ -304,18 +304,21 @@ def run_lifecycle_transitions(
     db.flush()
 
     # 3. Over-filtering rail: check block rate over last 100 setups per symbol
-    distinct_syms = [row[0] for row in db.query(TradeFeature.symbol).distinct().all()]
+    # Only real (non-backtest) setups count, and only blocks caused by a learned rule: a spread or session gate
+    # blocking a setup says nothing about whether a learned rule over-filters.
+    live_rows = TradeFeature.source != "BACKTEST"
+    distinct_syms = [row[0] for row in db.query(TradeFeature.symbol).filter(live_rows).distinct().all()]
     for sym in distinct_syms:
         recent_100 = (
             db.query(TradeFeature)
-            .filter(TradeFeature.symbol == sym)
+            .filter(TradeFeature.symbol == sym, live_rows)
             .order_by(TradeFeature.entry_time_utc.desc())
             .limit(100)
             .all()
         )
         if len(recent_100) < 10:
             continue
-        blocked_n = sum(1 for row in recent_100 if row.status == "BLOCKED")
+        blocked_n = sum(1 for row in recent_100 if row.status == "BLOCKED" and row.blocked_by_rule_code)
         block_rate = (blocked_n / len(recent_100)) * 100.0
         if block_rate > max_block_pct:
             # Revert newest LIVE rule on this pair back to SHADOW
