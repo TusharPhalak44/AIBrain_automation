@@ -494,6 +494,7 @@ def select_next_research_target(
     allow_cross_asset: bool = False,
     dq_blocked_pairs: Optional[Dict[str, Any]] = None,
     check_data_readiness: bool = False,
+    cycle_mode: Optional[str] = None,
 ) -> Tuple[str, str, str, str, Optional[AIStrategyProposal]]:
     """Choose the next (symbol, setup_type, timeframe) from coverage gaps + validated expectancy."""
     heatmap = build_pair_setup_heatmap(db, pairs=pairs, setups=setups, allow_cross_asset=allow_cross_asset)
@@ -566,6 +567,32 @@ def select_next_research_target(
         setup = setups[0] if setups else "session_breakout_v1"
         tf = timeframes[0] if timeframes else "M15"
         return sym, setup, tf, f"Default target {sym} x {setup} ({tf}).", None
+
+    # 0. NEW_SETUP: invented setups are stored as ai_dsl_* and never fill the family cells below, so the coverage
+    # gap would pick the alphabetically first pair forever. Rotate pairs by fewest invented setups instead.
+    if str(cycle_mode or "").upper() == "NEW_SETUP":
+        syms = sorted({str(c["symbol"]).upper(): c["symbol"] for c in eligible_cells}.items())
+        counts = dict(
+            db.query(func.upper(AIStrategyProposal.symbol), func.count(AIStrategyProposal.id))
+            .filter(AIStrategyProposal.created_by == "LLM_NEW_SETUP")
+            .group_by(func.upper(AIStrategyProposal.symbol))
+            .all()
+        )
+        sym_u, sym = min(syms, key=lambda kv: (int(counts.get(kv[0], 0)), kv[0]))
+        n_prev = int(counts.get(sym_u, 0))
+        cell = next(c for c in eligible_cells if str(c["symbol"]).upper() == sym_u)
+        tf = _pick_ready_timeframe(
+            sym,
+            timeframes,
+            n_prev,
+            readiness_cache=readiness_cache if check_data_readiness else None,
+            check_all_tfs=check_data_readiness,
+        )
+        reason = (
+            f"New-setup rotation: {sym} has the fewest AI-invented setups ({n_prev}) of "
+            f"{len(syms)} eligible pair(s). Testing {tf}."
+        )
+        return sym, cell["setup_type"], tf, reason, None
 
     # 1. Coverage gap first: pick cells with zero trials (and fewest proposals)
     untested = [c for c in eligible_cells if int(c["trials"]) == 0]
@@ -1499,6 +1526,7 @@ class AIResearchScheduler:
             allow_cross_asset=allow_cross,
             dq_blocked_pairs=dq_blocked,
             check_data_readiness=precheck_data,
+            cycle_mode=eff_mode,
         )
         if override_raw_spec is not None:
             target_symbol = str(override_raw_spec.get("symbol") or target_symbol).upper()
