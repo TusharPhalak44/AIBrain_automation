@@ -403,3 +403,34 @@ def test_price_only_style_has_no_trend_filter():
     for v in range(br.template_count("PRICE")):
         raw = br.build_template("GOLD#", "H1", "PRICE", v)
         assert raw["htf_filter"] == "NONE" and raw["filters"] == []
+
+
+def test_retest_rotation_gives_every_market_timeframe_and_style_a_turn(db_session):
+    from backend.app.db.models import AIStrategyProposal
+    from backend.app.strategy_factory import research_scheduler as rs
+
+    db_session.query(AIStrategyProposal).filter(
+        AIStrategyProposal.selection_reason.like("[BREAKOUT_RETEST%")
+    ).delete(synchronize_session=False)
+
+    def add(symbol, tf, reason, n):
+        db_session.add(
+            AIStrategyProposal(
+                proposal_hash=f"rot{n}", symbol=symbol, timeframe=tf, setup_type="x", strategy_id="x", spec_json="{}",
+                rationale="", selection_reason=reason, status="TESTED", created_by="LLM_NEW_SETUP",
+            )
+        )
+        db_session.commit()
+
+    for n in range(30):  # old, unrelated research on gold
+        add("GOLD#", "M5", "[NEW_SETUP 100% budget] x", n)
+    seen = set()
+    for n in range(24):
+        sym, _, tf, _, _ = rs.select_next_research_target(
+            db_session, pairs=["GOLD#", "SILVER#", "OILCASH#"], setups=["liquidity_sweep_fvg_v1"],
+            timeframes=["M15", "H1"], cycle_mode="NEW_SETUP", retest_focus=True,
+        )
+        style = rs._next_retest_style(db_session, sym, tf)
+        seen.add((sym.upper(), tf, style))
+        add(sym, tf, f"[BREAKOUT_RETEST · {style}] x", 100 + n)
+    assert len(seen) == 3 * 2 * 4

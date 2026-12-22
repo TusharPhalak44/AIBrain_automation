@@ -449,6 +449,23 @@ def _cell_is_fully_banned_by_dont_rules(
     return False
 
 
+RETEST_REASON_PREFIX = "[BREAKOUT_RETEST"
+
+
+def _next_retest_style(db: Session, symbol: str, timeframe: str) -> str:
+    """Next confirmation style for this market and timeframe, so each combination gets all of them in turn."""
+    done = (
+        db.query(func.count(AIStrategyProposal.id))
+        .filter(
+            func.upper(AIStrategyProposal.symbol) == symbol.upper(),
+            func.upper(AIStrategyProposal.timeframe) == timeframe.upper(),
+            AIStrategyProposal.selection_reason.like(f"{RETEST_REASON_PREFIX}%"),
+        )
+        .scalar()
+    )
+    return breakout_retest.pick_style(int(done or 0))
+
+
 def _pick_ready_timeframe(
     symbol: str,
     timeframes: List[str],
@@ -497,6 +514,7 @@ def select_next_research_target(
     dq_blocked_pairs: Optional[Dict[str, Any]] = None,
     check_data_readiness: bool = False,
     cycle_mode: Optional[str] = None,
+    retest_focus: bool = False,
 ) -> Tuple[str, str, str, str, Optional[AIStrategyProposal]]:
     """Choose the next (symbol, setup_type, timeframe) from coverage gaps + validated expectancy."""
     heatmap = build_pair_setup_heatmap(db, pairs=pairs, setups=setups, allow_cross_asset=allow_cross_asset)
@@ -574,9 +592,12 @@ def select_next_research_target(
     # gap would pick the alphabetically first pair forever. Rotate pairs by fewest invented setups instead.
     if str(cycle_mode or "").upper() == "NEW_SETUP":
         syms = sorted({str(c["symbol"]).upper(): c["symbol"] for c in eligible_cells}.items())
+        rotation = [AIStrategyProposal.created_by == "LLM_NEW_SETUP"]
+        if retest_focus:  # older, unrelated setups must not push a market to the back of the queue
+            rotation.append(AIStrategyProposal.selection_reason.like(f"{RETEST_REASON_PREFIX}%"))
         counts = dict(
             db.query(func.upper(AIStrategyProposal.symbol), func.count(AIStrategyProposal.id))
-            .filter(AIStrategyProposal.created_by == "LLM_NEW_SETUP")
+            .filter(*rotation)
             .group_by(func.upper(AIStrategyProposal.symbol))
             .all()
         )
@@ -1493,16 +1514,14 @@ class AIResearchScheduler:
 
         # Breakout-retest focus: every automatic cycle invents one standalone retest strategy
         focus = breakout_retest.normalize_focus(getattr(cfg, "research_focus", None))
-        retest_style: Optional[str] = None
+        retest_focus = False
         if (
             focus == breakout_retest.FOCUS_BREAKOUT_RETEST
             and override_raw_spec is None
             and override_dsl_raw is None
         ):
             cycle_mode = "NEW_SETUP"
-            retest_style = breakout_retest.pick_style(
-                db.query(func.count(AIStrategyProposal.id)).filter(AIStrategyProposal.created_by == "LLM_NEW_SETUP").scalar() or 0,
-            )
+            retest_focus = True
 
         # Decide cycle mode: NEW_SETUP (default 30% budget) vs TUNE existing (70% budget)
         eff_mode = (
@@ -1560,6 +1579,7 @@ class AIResearchScheduler:
             dq_blocked_pairs=dq_blocked,
             check_data_readiness=precheck_data,
             cycle_mode=eff_mode,
+            retest_focus=retest_focus,
         )
         if override_raw_spec is not None:
             target_symbol = str(override_raw_spec.get("symbol") or target_symbol).upper()
@@ -1681,10 +1701,11 @@ class AIResearchScheduler:
                 if override_dsl_raw is not None:
                     target_symbol = str(override_dsl_raw.get("symbol") or target_symbol).upper()
                     target_tf = str(override_dsl_raw.get("signal_tf") or target_tf).upper()
+                retest_style = _next_retest_style(db, target_symbol, target_tf) if retest_focus else None
                 new_reason = f"[NEW_SETUP {getattr(cfg, 'new_setup_budget_pct', 30)}% budget] {selection_reason}"
                 if retest_style:
                     new_reason = (
-                        f"[BREAKOUT_RETEST · {breakout_retest.CONFIRMATION_STYLES[retest_style]['label']}] {selection_reason}"
+                        f"{RETEST_REASON_PREFIX} · {breakout_retest.CONFIRMATION_STYLES[retest_style]['label']}] {selection_reason}"
                     )
                 proposal, invented_setup_obj = self.generator.generate_new_setup_proposal(
                     db,
