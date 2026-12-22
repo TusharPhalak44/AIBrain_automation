@@ -21,6 +21,8 @@ async def test_research_cycle_runs_in_a_child_process_on_the_test_database(db_se
 
     assert out["status"] == "QUEUED_FOR_REVIEW", out
     assert out["research_pid"] != os.getpid()
+    # The child started with the test database in its environment, so even its import-time bootstrap stayed off live
+    assert out["research_env_db"] == db_session.get_bind().url.database
     db_session.expire_all()
     # The child wrote to the test database this session reads
     assert db_session.query(AIStrategyProposal).filter_by(id=out["proposal_id"]).count() == 1

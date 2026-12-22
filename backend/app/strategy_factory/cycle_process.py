@@ -26,11 +26,13 @@ logger = logging.getLogger(__name__)
 RESEARCH_LOG_NAME = "research.log"
 
 _expected_db: Optional[str] = None
+_env_db_at_start: Optional[str] = None
 
 
 def _child_init(database_name: str, log_dir: Optional[str], log_name: str = RESEARCH_LOG_NAME) -> None:
     """Runs once in the child before any cycle: same database as the parent, own log file."""
-    global _expected_db
+    global _expected_db, _env_db_at_start
+    _env_db_at_start = os.environ.get("MYSQL_DATABASE")
     from backend.app.core.config import settings
 
     settings.MYSQL_DATABASE = database_name
@@ -83,6 +85,7 @@ def _run_cycle_in_child(kwargs: Dict[str, Any]) -> Dict[str, Any]:
     # Only plain data crosses the process boundary
     out = json.loads(json.dumps(res, default=str))
     out["research_pid"] = os.getpid()
+    out["research_env_db"] = _env_db_at_start
     return out
 
 
@@ -95,6 +98,10 @@ class ResearchCycleProcess:
     def _ensure_pool(self) -> ProcessPoolExecutor:
         if self._pool is None:
             from backend.app.db.session import engine
+
+            # The child imports db.session, whose import-time bootstrap connects to settings.MYSQL_DATABASE. Settings
+            # read the environment before .env, so the child must inherit this process's database name, never .env's.
+            os.environ["MYSQL_DATABASE"] = str(engine.url.database)
 
             try:
                 from backend.app.core.logging_config import LOG_DIR, log_file_name
