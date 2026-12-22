@@ -5,8 +5,9 @@ backend it holds the GIL, so every database or socket call on the event loop wai
 28.5 s instead of 0.11 s. Scans, stop management, the reconciler and the EA heartbeat stalled for up to two
 minutes, and the watchdog reported MySQL as lost. In its own process the cycle cannot slow the live loop.
 
-The child sets its database before any database module is imported and refuses to run if its engine points at a
-different one, so a pytest parent can never send it to the live database.
+The child is given the parent's database name, rebinds its engine to it, refuses connections to any other database
+and refuses to run a cycle if its engine points elsewhere, so a pytest parent can never send it to the live one.
+It logs to its own research.log (pytest_research.log under pytest).
 """
 
 from __future__ import annotations
@@ -27,7 +28,7 @@ RESEARCH_LOG_NAME = "research.log"
 _expected_db: Optional[str] = None
 
 
-def _child_init(database_name: str, log_dir: Optional[str]) -> None:
+def _child_init(database_name: str, log_dir: Optional[str], log_name: str = RESEARCH_LOG_NAME) -> None:
     """Runs once in the child before any cycle: same database as the parent, own log file."""
     global _expected_db
     from backend.app.core.config import settings
@@ -58,7 +59,7 @@ def _child_init(database_name: str, log_dir: Optional[str]) -> None:
         root = logging.getLogger()
         root.setLevel(logging.INFO)
         handler = RotatingFileHandler(
-            str(Path(log_dir) / RESEARCH_LOG_NAME), maxBytes=10 * 1024 * 1024, backupCount=3, encoding="utf-8"
+            str(Path(log_dir) / log_name), maxBytes=10 * 1024 * 1024, backupCount=3, encoding="utf-8"
         )
         handler.setFormatter(
             logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
@@ -96,16 +97,17 @@ class ResearchCycleProcess:
             from backend.app.db.session import engine
 
             try:
-                from backend.app.core.logging_config import LOG_DIR
+                from backend.app.core.logging_config import LOG_DIR, log_file_name
 
                 log_dir: Optional[str] = str(LOG_DIR)
+                log_name = log_file_name(RESEARCH_LOG_NAME)
             except Exception:
-                log_dir = None
+                log_dir, log_name = None, RESEARCH_LOG_NAME
             self._pool = ProcessPoolExecutor(
                 max_workers=1,
                 mp_context=multiprocessing.get_context("spawn"),
                 initializer=_child_init,
-                initargs=(str(engine.url.database), log_dir),
+                initargs=(str(engine.url.database), log_dir, log_name),
             )
         return self._pool
 

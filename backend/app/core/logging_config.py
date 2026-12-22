@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 import threading
 import time
 from collections import deque
@@ -12,7 +13,18 @@ from pathlib import Path
 from typing import Deque
 
 LOG_DIR = Path(__file__).resolve().parents[2] / "logs"
-LOG_FILE = LOG_DIR / "app.log"
+
+
+def running_under_pytest() -> bool:
+    return "pytest" in sys.modules or bool(os.environ.get("PYTEST_CURRENT_TEST"))
+
+
+def log_file_name(base: str) -> str:
+    """Tests log to pytest_<base> so their fake plans and errors never mix into the live logs."""
+    return f"pytest_{base}" if running_under_pytest() else base
+
+
+LOG_FILE = LOG_DIR / log_file_name("app.log")
 MAX_BYTES = 10 * 1024 * 1024  # 10 MB
 BACKUP_COUNT = 5
 
