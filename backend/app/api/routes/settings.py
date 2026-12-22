@@ -54,7 +54,7 @@ class SettingsUpdateSchema(BaseModel):
     broker_tz_offset_sec: Optional[int] = None
     gemini_use_free_tier: Optional[bool] = None
     paper_trading_enabled: Optional[bool] = None
-    max_dollar_risk_per_trade: Optional[float] = None
+    max_dollar_risk_per_trade: Optional[float] = Field(None, ge=5, le=250)
     micro_account_equity_threshold: Optional[float] = None
     micro_account_max_risk_pct: Optional[float] = None
     copilot_staging_ttl_min: Optional[int] = None

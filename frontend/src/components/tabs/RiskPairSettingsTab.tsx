@@ -22,9 +22,10 @@ import {
 import { INSTRUMENTS, InstrumentInfo, isMarketOpen, getAssetClassColor } from "../../constants/instruments";
 import { api } from "../../services/api";
 import { useToast } from "../Toast";
-import { fmtUsd, fmtPct } from "../../utils/format";
+import { fmtPct } from "../../utils/format";
 import { HardeningMetricsPanel } from "./HardeningMetricsPanel";
 import { AIModelsCard } from "./AIModelsCard";
+import { MaxRiskPerTradeEditor } from "./MaxRiskPerTradeEditor";
 
 interface RiskPairSettingsTabProps {
   onOpenAdvancedSettings?: () => void;
@@ -289,9 +290,10 @@ export const RiskPairSettingsTab: React.FC<RiskPairSettingsTabProps> = ({
             <div className="flex justify-between items-center py-1 border-b border-slate-900">
               <span className="text-slate-400">Risk Per Trade (Scalp / Swing):</span>
               <span className="font-bold text-emerald-400">
-                {fmtPct(appSettings?.scalp_risk_pct ?? 0.5)} / {fmtPct(appSettings?.swing_risk_pct ?? 1.0)} ({fmtUsd(appSettings?.max_dollar_risk_per_trade ?? 50)} Cap)
+                {fmtPct(appSettings?.scalp_risk_pct ?? 0.5)} / {fmtPct(appSettings?.swing_risk_pct ?? 1.0)}
               </span>
             </div>
+            <MaxRiskPerTradeEditor value={appSettings?.max_dollar_risk_per_trade ?? null} onSaved={fetchTelemetry} />
             <div className="flex justify-between items-center py-1">
               <span className="text-slate-400">Margin Cap:</span>
               <span className="font-bold text-slate-200">

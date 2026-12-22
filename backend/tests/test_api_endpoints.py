@@ -140,3 +140,15 @@ def test_telegram_recipient_endpoints(client):
     # Delete recipient
     del_res = client.delete(f"/api/telegram/recipients/{rec_id}")
     assert del_res.status_code == 200
+
+
+def test_max_risk_per_trade_can_be_changed_within_limits(client):
+    before = client.get("/api/settings").json()["max_dollar_risk_per_trade"]
+    try:
+        assert client.post("/api/settings", json={"max_dollar_risk_per_trade": 80}).status_code == 200
+        assert client.get("/api/settings").json()["max_dollar_risk_per_trade"] == 80
+        for bad in (-10, 0, 251):  # a zero or negative cap would switch the cap off
+            assert client.post("/api/settings", json={"max_dollar_risk_per_trade": bad}).status_code == 422
+        assert client.get("/api/settings").json()["max_dollar_risk_per_trade"] == 80
+    finally:
+        client.post("/api/settings", json={"max_dollar_risk_per_trade": before})
