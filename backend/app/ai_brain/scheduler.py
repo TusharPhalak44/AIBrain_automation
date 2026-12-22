@@ -1706,7 +1706,6 @@ class LiveIntervalScheduler:
             # Check for upcoming setup radar alert (Pre-Trigger Setup Radar)
             if report and (report.upcoming_setup_json or getattr(report, "readiness_pct", 0) >= 60 or report.decision == "PRE_TRIGGER"):
                 try:
-                    import json
                     from backend.app.ai_brain.telegram_notifier import telegram_notifier
                     up = json.loads(report.upcoming_setup_json) if report.upcoming_setup_json else {}
                     t_zone = float(up.get("trigger_zone_price") or report.entry_price or (packet.bid if packet else 0.0))
