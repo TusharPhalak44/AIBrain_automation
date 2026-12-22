@@ -263,6 +263,8 @@ def evaluate_combination_window(
     equity = float(initial_equity)
     cum_r = 0.0
     trades: List[Dict[str, Any]] = []
+    n_plan_signals = 0
+    plan_rejects: Dict[str, int] = {}
     equity_curve: List[Dict[str, Any]] = []
     open_state: Optional[PositionState] = None
     open_meta: Dict[str, Any] = {}
@@ -554,7 +556,10 @@ def evaluate_combination_window(
             sl_cfg=sl_cfg,
             tp_cfg=tp_cfg,
         )
+        n_plan_signals += 1
         if not plan.get("valid"):
+            cat = plan_reject_category(plan.get("reason"))
+            plan_rejects[cat] = plan_rejects.get(cat, 0) + 1
             continue
 
         pending_plan = plan
@@ -565,7 +570,34 @@ def evaluate_combination_window(
         "equity_curve": equity_curve,
         "worker_pid": os.getpid(),
         "bars_evaluated": max(0, n_bars - warmup_start),
+        "plan_signals": n_plan_signals,
+        "plan_rejects": plan_rejects,
     }
+
+
+def plan_reject_category(reason: Any) -> str:
+    """Stable category for a refused trade plan, so failures can say why signals never became trades."""
+    s = str(reason or "").strip()
+    low = s.lower()
+    if "spread friction" in low:
+        return "SPREAD_FRICTION"
+    if "r:r" in low or "rr " in low:
+        return "NET_RR_BELOW_MIN"
+    head = "".join(ch for ch in s.split("(", 1)[0].split(":", 1)[0] if not ch.isdigit()).strip()
+    return (head.upper().replace(" ", "_") or "INVALID_PLAN")[:40]
+
+
+def dominant_plan_reject(out: Dict[str, Any]) -> Optional[str]:
+    """Fail-reason text when most signals were refused at plan stage, else None."""
+    total = int(out.get("plan_signals") or 0)
+    rejects = dict(out.get("plan_rejects") or {})
+    if total <= 0 or not rejects:
+        return None
+    cat, n = max(rejects.items(), key=lambda kv: kv[1])
+    if n * 2 < total:
+        return None
+    hint = " (spread is too large a share of the stop: stops too tight for this timeframe)" if cat == "SPREAD_FRICTION" else ""
+    return f"SIGNALS_DROPPED_{cat} ({n} of {total} signals refused{hint})"
 
 
 def _worker_task_entrypoint(task: Dict[str, Any]) -> Dict[str, Any]:

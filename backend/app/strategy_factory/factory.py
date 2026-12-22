@@ -56,6 +56,7 @@ from backend.app.strategy_factory.search_space import (
     run_optuna_tpe_refinement,
 )
 from backend.app.strategy_factory.worker import (
+    dominant_plan_reject,
     evaluate_combination_window,
     run_parallel_evaluations,
 )
@@ -894,6 +895,9 @@ class StrategyFactory:
             is_fails: List[str] = []
             if is_m["trades"] < min_is_req:
                 is_fails.append(f"INSUFFICIENT_IS_TRADES ({is_m['trades']} < {min_is_req})")
+                _dropped = dominant_plan_reject(is_out)
+                if _dropped:
+                    is_fails.append(_dropped)
             if is_m["expectancy_r"] <= 0.0:
                 is_fails.append(f"IS_NON_POSITIVE ({is_m['expectancy_r']})")
             self._append_backtest_result(
