@@ -222,6 +222,7 @@ class OrderExecutor:
         require_auto_mode: bool = False,
         signal_source: Optional[str] = None,
         post_send_hook: Optional[Callable[[], None]] = None,
+        cap_tp_distance: bool = True,
     ) -> ExecutionResult:
         """Execute an autonomous MARKET or Anti-Chase LIMIT order (or PAPER / MT5_OFFLINE).
 
@@ -418,7 +419,8 @@ class OrderExecutor:
 
             cur_sl = float(sl)
             ref_p = entry if local_is_limit else live_price
-            cur_tp = clamp_tp_price(symbol, dir_u, ref_p, float(tp2), digits)
+            # Swing-ladder orders keep their real last target: earlier targets bank profit on the way there
+            cur_tp = clamp_tp_price(symbol, dir_u, ref_p, float(tp2), digits) if cap_tp_distance else round(float(tp2), digits)
 
             if dir_u == "BUY":
                 ref_bid = entry if local_is_limit else tick.bid

@@ -13,12 +13,12 @@ Plan Sections 4.2, 4.3, 4.4, 4.6:
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 import pandas as pd
 
 from backend.app.ai_brain.swing_structure_engine import compute_short_horizon_targets
 from backend.app.core.instruments import get_point_size, get_symbol_spec
-from backend.app.core.risk_engine import risk_engine
+from backend.app.core.risk_engine import get_min_tp1_rr, risk_engine
 from backend.app.core.risk_governor import clamp_adaptive_risk_multiplier
 from backend.app.execution.strategy_protocol import Signal
 from backend.app.strategy_lab.indicators import atr, detect_fvg, swing_highs, swing_lows
@@ -50,7 +50,7 @@ class SLRuleConfig:
 
 @dataclass
 class TPRuleConfig:
-    tp_mode: str = "STRUCTURE"  # FIXED_R | STRUCTURE | ATR_MULT
+    tp_mode: str = "STRUCTURE"  # FIXED_R | STRUCTURE | ATR_MULT | STRATEGY | SWING_TARGET | SWING_LADDER
     tp1_r: float = 1.5
     tp2_r: float = 2.5
     tp1_atr_mult: float = 2.5
@@ -61,6 +61,11 @@ class TPRuleConfig:
     # `swing_target_lookback` closed bars of `swing_tf` (fallback: tp1_r). TP2 = tp2_r (never < TP1).
     swing_target_lookback: int = 20
     swing_tf: str = ""
+    # SWING_LADDER mode: scale out at up to `ladder_max_targets` successive swing levels beyond entry,
+    # found in the last `ladder_lookback` closed bars and at least `ladder_min_gap_r` apart.
+    ladder_max_targets: int = 4
+    ladder_lookback: int = 150
+    ladder_min_gap_r: float = 0.7
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -264,6 +269,46 @@ def _recent_opposing_swing(df: Optional[pd.DataFrame], is_buy: bool, entry_price
     return None
 
 
+def compute_swing_ladder(
+    df: Optional[pd.DataFrame],
+    is_buy: bool,
+    entry_price: float,
+    sl_dist: float,
+    *,
+    min_first_dist: float,
+    fallback_first_r: float = 1.5,
+    max_targets: int = 4,
+    lookback: int = 150,
+    min_gap_r: float = 0.7,
+) -> List[float]:
+    """Successive swing highs (BUY) / lows (SELL) beyond entry, nearest first.
+
+    Causal: only confirmed pivots inside the closed bars passed in. Levels nearer than `min_first_dist`
+    are skipped, since they cannot pay for the risk. When fewer swings exist than requested (for example
+    at new highs) the ladder continues in steps of max(1R, min_gap_r).
+    """
+    if sl_dist <= 0:
+        return []
+    n = max(1, int(max_targets))
+    gap = max(0.1, float(min_gap_r)) * sl_dist
+    dists: List[float] = []
+    if df is not None and len(df) >= 6:
+        window = df.tail(int(max(lookback, 10)) + 2)
+        piv = (swing_highs if is_buy else swing_lows)(window, left=2, right=2).dropna()
+        for d in sorted((float(v) - entry_price) if is_buy else (entry_price - float(v)) for v in piv.tolist()):
+            if d < min_first_dist or (dists and d - dists[-1] < gap):
+                continue
+            dists.append(d)
+            if len(dists) >= n:
+                break
+    if not dists:
+        dists.append(max(min_first_dist, float(fallback_first_r) * sl_dist))
+    while len(dists) < n:
+        dists.append(dists[-1] + max(sl_dist, gap))
+    levels = [entry_price + d if is_buy else entry_price - d for d in dists]
+    return [v for v in levels if v > 0]
+
+
 def compute_targets(
     signal: Signal,
     entry_price: float,
@@ -287,6 +332,7 @@ def compute_targets(
 
     m15_atr = float(features.get("m15_atr_14") or sl_dist)
     sign = 1.0 if is_buy else -1.0
+    ladder: List[float] = []
 
     tp1 = entry_price + sign * (c.tp1_r * sl_dist)
     tp2 = entry_price + sign * (c.tp2_r * sl_dist)
@@ -329,6 +375,22 @@ def compute_targets(
             fixed_tp2 = entry_price + sign * (c.tp2_r * sl_dist)
             tp2 = max(tp1, fixed_tp2) if is_buy else min(tp1, fixed_tp2)
         # else: keep the fixed-R tp1/tp2 computed above (fallback)
+    elif tp_mode == "SWING_LADDER":
+        df_sw = _first_non_empty_df(bars_by_tf, *([c.swing_tf.upper()] if c.swing_tf else []), "M15")
+        ladder = compute_swing_ladder(
+            df_sw,
+            is_buy,
+            entry_price,
+            sl_dist,
+            # Same net R:R floor the geometry gate enforces, plus one tick so rounding cannot fail it
+            min_first_dist=get_min_tp1_rr(mode_u) * sl_dist + spread_price + 2.0 * 10.0 ** (-digits),
+            fallback_first_r=float(c.tp1_r),
+            max_targets=int(c.ladder_max_targets),
+            lookback=int(c.ladder_lookback),
+            min_gap_r=float(c.ladder_min_gap_r),
+        )
+        if ladder:
+            tp1, tp2 = ladder[0], ladder[-1]
 
     # Optional independent tp2_mode override
     tp2_m = (c.tp2_mode or "SAME_AS_TP1").upper()
@@ -366,6 +428,7 @@ def compute_targets(
         "tp2": tp2,
         "tp_mode": tp_mode,
         "partial_pct_at_tp1": partial_pct,
+        "targets": [round(float(v), digits) for v in ladder],
     }
 
 
@@ -432,6 +495,7 @@ def build_parameterised_trade_plan(
         "tp2": tp_plan["tp2"],
         "tp_mode": tp_plan["tp_mode"],
         "partial_pct_at_tp1": tp_plan["partial_pct_at_tp1"],
+        "targets": list(tp_plan.get("targets") or []),
         "spread_price": spread_price,
         "m15_atr_14": sl_plan["m15_atr_14"],
     }

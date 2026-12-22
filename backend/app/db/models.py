@@ -501,6 +501,11 @@ class TradeLedger(Base):
     ai_analysis_summary: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     loss_postmortem_text: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     audit_trail_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    # Strategy Lab trades: managed live with the exact exits that were backtested
+    targets_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # swing targets, nearest first
+    targets_hit: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    exit_profile_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    signal_tf: Mapped[Optional[str]] = mapped_column(String(8), nullable=True)
 
     opened_at_utc: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=now_utc, nullable=False
@@ -1434,6 +1439,8 @@ class AIResearchConfig(Base):
         nullable=False,
     )
     timeframes_json: Mapped[str] = mapped_column(Text, default='["M15","H1"]', nullable=False)
+    research_focus: Mapped[str] = mapped_column(String(24), default="ALL", nullable=False)  # ALL | BREAKOUT_RETEST
+    auto_demo_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     cycle_interval_sec: Mapped[int] = mapped_column(Integer, default=300, nullable=False)
     last_cycle_at_utc: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     last_cycle_summary: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
@@ -1527,6 +1534,8 @@ class StrategyWallet(Base):
     backtest_expectancy_r: Mapped[float] = mapped_column(Numeric(12, 4), default=0.0, nullable=False)
     backtest_max_dd_pct: Mapped[float] = mapped_column(Numeric(10, 4), default=0.0, nullable=False)
     backtest_trades: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    # Out-of-sample details shown on the strategy card, and the cash risk of the smallest order
+    backtest_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     demo_trades: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     demo_expectancy_r: Mapped[float] = mapped_column(Numeric(12, 4), default=0.0, nullable=False)
     retire_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)

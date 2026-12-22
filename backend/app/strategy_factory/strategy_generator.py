@@ -46,6 +46,7 @@ from backend.app.db.models import (
 )
 from backend.app.execution.strategy_adapters import get_strategy, list_strategies, register_dynamic_strategy
 from backend.app.execution.strategy_protocol import Signal, validate_strategy_params
+from backend.app.strategy_factory import breakout_retest
 from backend.app.strategy_factory.metrics import MIN_EVIDENCE_TRADES, cap_profit_factor
 from backend.app.strategy_factory.research_memory import (
     build_pair_research_summary,
@@ -107,7 +108,7 @@ VALID_HTF_FILTERS = ("NONE", "H1", "H4", "CONSENSUS")
 VALID_SESSIONS = ("ALL", "ASIA", "LONDON", "NY", "LONDON_NY_OVERLAP")
 VALID_TRAIL_MODES = ("NONE", "ATR_CHANDELIER", "SWING_PIVOT", "HWM_TIERS", "PARABOLIC_STEP")
 VALID_SL_MODES = ("ATR_MULT", "SWING_POINT", "M15_STRUCTURE", "M5_ATR", "M1_SWEEP", "FIXED_R_FROM_INVALIDATION")
-VALID_TP_MODES = ("FIXED_R", "STRUCTURAL", "HYBRID", "STRATEGY", "SWING_TARGET")
+VALID_TP_MODES = ("FIXED_R", "STRUCTURAL", "HYBRID", "STRATEGY", "SWING_TARGET", "SWING_LADDER")
 VALID_TIMEFRAMES = ("M5", "M15", "M30", "H1", "H4")
 
 CRYPTO_BASES = {"BTCUSD", "ETHUSD", "SOLUSD", "XRPUSD", "BNBUSD", "ADAUSD", "DOGEUSD"}
@@ -375,6 +376,15 @@ def coerce_proposal_to_combination_spec(
         "tp2_r": tp2_r,
         "partial_pct_at_tp1": partial_pct,
     }
+    # Mode-specific keys must survive coercion, or the backtest silently runs on defaults
+    if tp_mode == "SWING_TARGET" and tp_raw.get("swing_target_lookback") is not None:
+        tp_rule["swing_target_lookback"] = max(5, min(100, int(tp_raw["swing_target_lookback"])))
+        tp_rule["swing_tf"] = signal_tf
+    elif tp_mode == "SWING_LADDER":
+        tp_rule["ladder_max_targets"] = max(3, min(5, int(tp_raw.get("ladder_max_targets", 4))))
+        tp_rule["ladder_lookback"] = max(40, min(300, int(tp_raw.get("ladder_lookback", 150))))
+        tp_rule["ladder_min_gap_r"] = round(max(0.5, min(2.0, float(tp_raw.get("ladder_min_gap_r", 0.7)))), 2)
+        tp_rule["swing_tf"] = signal_tf
 
     ex_raw = dict(raw.get("exit_profile") or {})
     trail_mode = str(ex_raw.get("trail_mode") or "HWM_TIERS").upper()
@@ -1312,6 +1322,7 @@ def classify_llm_api_exception(exc: Exception) -> str:
 MAX_RESEARCH_PROMPT_CHARS = 3500
 # The DSL catalog plus the output example alone exceed 3500, so the new-setup prompt needs its own limit
 MAX_NEW_SETUP_PROMPT_CHARS = 5000
+MAX_FOCUS_PROMPT_CHARS = 6000  # the breakout-retest focus adds its own rules and a longer example
 MAX_RESEARCH_OUTPUT_TOKENS = 1500
 _LLM_PROMPT_CACHE: Dict[str, Dict[str, Any]] = {}
 _LLM_PROMPT_CACHE_MAX = 256
@@ -1789,6 +1800,7 @@ class StrategyGenerator:
         existing_setups: List[AIInventedSetup],
         dont_rules: Optional[List[OperatorRule]] = None,
         pair_summary: str = "",
+        base_setup: Optional[str] = None,
     ) -> str:
         existing_names = [f"{s.name[:24]}({s.status})" for s in existing_setups[:8]]
         dont_block = format_dont_rules_hard_constraints(
@@ -1815,7 +1827,9 @@ class StrategyGenerator:
         )
         head = (
             "Quant researcher: invent ONE causal Building-Block DSL setup. STRICT RAW JSON ONLY (no code/fences).\n"
-            f"TARGET: symbol={target_symbol} signal_tf={target_tf}; mode=SCALP|SWING; aim for high trade frequency.\n"
+            f"TARGET: symbol={target_symbol} signal_tf={target_tf}; mode=SCALP|SWING; "
+            f"{'prefer few, clean trades' if base_setup else 'aim for high trade frequency'}.\n"
+            f"{breakout_retest.prompt_block(base_setup) if base_setup else ''}"
             f"{_rr_line}"
             f"{_allowed_keys_line}"
             f"HARD_DONT_RULES:\n{dont_block}\n"
@@ -1833,9 +1847,18 @@ class StrategyGenerator:
             '"exit_profile":{"trail_mode":"ATR_CHANDELIER","be_trigger_r":0.8,"be_offset_r":0.05,"chandelier_atr_mult":2.2,"time_stop_bars":0,"weekend_triple_swap_exit":true},'
             '"rationale":"brief edge hypothesis"}'
         )
+        limit = MAX_NEW_SETUP_PROMPT_CHARS
+        if base_setup:
+            example = breakout_retest.build_template(target_symbol, target_tf, base_setup)
+            schema = (
+                f"{catalog_txt}\nUse only the parameter names listed above, exactly as spelled. "
+                "Vary the numbers and filters; do not copy the example.\nOUTPUT_JSON:\n"
+                f"{json.dumps(example, separators=(',', ':'))}"
+            )
+            limit = MAX_FOCUS_PROMPT_CHARS
         # Only the optional history may be shortened. Cutting the end removed the schema, and the model then
         # invented parameter names that validation rejected.
-        room = max(0, MAX_NEW_SETUP_PROMPT_CHARS - len(head) - len(schema) - 1)
+        room = max(0, limit - len(head) - len(schema) - 1)
         history = f"{summary_block}{existing_line}"[:room]
         if history and not history.endswith("\n"):
             history += "\n"
@@ -1919,10 +1942,13 @@ class StrategyGenerator:
         selection_reason: str,
         override_dsl_raw: Optional[Dict[str, Any]] = None,
         sample_df: Optional[pd.DataFrame] = None,
+        base_setup: Optional[str] = None,
     ) -> Tuple[AIStrategyProposal, Optional[AIInventedSetup]]:
         """Invent a NEW Building-Block DSL setup family, validate schema+AST+no-lookahead, dedup by logic hash.
 
         Tagged strictly with `source = 'LLM_NEW_SETUP'` (`created_by = 'LLM_NEW_SETUP'`).
+        `base_setup` switches on the breakout-retest focus: retest entry, swing-by-swing targets, and
+        confirming indicators taken from that base setup.
         """
         context = build_research_context(db, pairs=pairs, setups=setups)
         existing_rows = db.query(AIInventedSetup).order_by(desc(AIInventedSetup.id)).all()
@@ -1943,15 +1969,31 @@ class StrategyGenerator:
                 existing_setups=existing_rows,
                 dont_rules=dont_rules,
                 pair_summary=pair_summary,
+                base_setup=base_setup,
             )
             self._last_llm_model_used = None
             llm_out = self._call_llm(db, prompt, symbol=target_symbol, call_purpose="AI_NEW_SETUP_INVENTION")
             if llm_out is not None:
                 raw_dsl = llm_out
+                if base_setup and isinstance(llm_out, dict):
+                    raw_dsl = breakout_retest.enforce_focus(llm_out, symbol=target_symbol, timeframe=target_tf)
                 llm_model_label = (
                     self._last_llm_model_used
                     or (settings.LLM_REASONING_MODEL or "gemini-3.6-flash").strip().removeprefix("models/")
                 )
+            elif base_setup:
+                raw_dsl = breakout_retest.build_template(target_symbol, target_tf, base_setup)
+                used = {
+                    (str(r.name), str(r.symbol_scope).upper(), str(json.loads(r.dsl_json or "{}").get("signal_tf")).upper())
+                    for r in existing_rows
+                }
+                for variant in range(breakout_retest.template_count(base_setup)):
+                    cand = breakout_retest.build_template(target_symbol, target_tf, base_setup, variant)
+                    ok_c, spec_c, _, _ = validate_dsl_setup_and_ast(cand)
+                    if ok_c and spec_c is not None and (spec_c.name.strip(), target_symbol.upper(), target_tf.upper()) not in used:
+                        raw_dsl = cand
+                        break
+                llm_model_label = "TEMPLATE_DSL"
             else:
                 raw_dsl = self._deterministic_new_setup_dsl(
                     target_symbol=target_symbol,
@@ -2012,6 +2054,15 @@ class StrategyGenerator:
             db.commit()
             db.refresh(rej_prop)
             return rej_prop, None
+
+        # The logic hash ignores market and timeframe. An idea tested on gold H1 is still untested on silver M15, so
+        # another market gets its own family (its own bars, mode and results) unless the idea itself was banned.
+        prior = existing_by_hash.get(logic_hash)
+        if prior is not None and str(prior.status or "").upper() != "BANNED":
+            prior_tf = str(json.loads(prior.dsl_json or "{}").get("signal_tf") or "").upper()
+            market = (dsl_spec.symbol.strip().upper(), dsl_spec.signal_tf.upper())
+            if market != (str(prior.symbol_scope or "").upper(), prior_tf):
+                logic_hash = hashlib.sha256(f"{logic_hash}|{market[0]}|{market[1]}".encode("utf-8")).hexdigest()
 
         family_id = make_dsl_family_id(logic_hash)
 
@@ -2095,6 +2146,7 @@ class StrategyGenerator:
                     "invented_setup_id": inv_setup.id,
                     "family_id": family_id,
                     "logic_hash": logic_hash,
+                    "base_setup": base_setup,
                     "dsl_normalization_warnings": list(norm.warnings),
                 }
             ),
@@ -2180,7 +2232,7 @@ def _dsl_spec_to_combination_spec(dsl_spec: SetupDSLSpec, family_id: str) -> Com
             "sl_buffer_atr": 0.0,
         },
         tp_rule={
-            "tp_mode": ("SWING_TARGET" if tp.tp_mode == "SWING_TARGET" else "STRATEGY"),
+            "tp_mode": (tp.tp_mode if tp.tp_mode in ("SWING_TARGET", "SWING_LADDER") else "STRATEGY"),
             "tp1_r": float(tp.tp1_r),
             "tp2_r": float(tp.tp2_r),
             "partial_pct_at_tp1": int(tp.partial_pct_at_tp1),
@@ -2188,6 +2240,16 @@ def _dsl_spec_to_combination_spec(dsl_spec: SetupDSLSpec, family_id: str) -> Com
             **(
                 {"swing_target_lookback": int(tp.swing_target_lookback), "swing_tf": dsl_spec.signal_tf}
                 if tp.tp_mode == "SWING_TARGET"
+                else {}
+            ),
+            **(
+                {
+                    "ladder_max_targets": int(tp.ladder_max_targets),
+                    "ladder_lookback": int(tp.ladder_lookback),
+                    "ladder_min_gap_r": float(tp.ladder_min_gap_r),
+                    "swing_tf": dsl_spec.signal_tf,
+                }
+                if tp.tp_mode == "SWING_LADDER"
                 else {}
             ),
         },

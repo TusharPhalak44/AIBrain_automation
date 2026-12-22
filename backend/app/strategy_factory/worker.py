@@ -322,6 +322,10 @@ def evaluate_combination_window(
                 eff_sl = round((fill_price - sl_dist) if is_buy else (fill_price + sl_dist), spec.digits)
                 eff_tp1 = round((fill_price + tp1_dist) if is_buy else (fill_price - tp1_dist), spec.digits)
                 eff_tp2 = round((fill_price + tp2_dist) if is_buy else (fill_price - tp2_dist), spec.digits)
+                eff_targets = [
+                    round(fill_price + (float(t) - float(pending_plan["entry_price"])), spec.digits)
+                    for t in (pending_plan.get("targets") or [])
+                ]
 
                 # Position sizing: risk_pct of equity
                 risk_usd = max(1.0, equity * (float(risk_pct) / 100.0))
@@ -346,6 +350,7 @@ def evaluate_combination_window(
                     symbol=symbol,
                     mode=pending_plan.get("mode", "SCALP"),
                     is_24_7=(spec.asset_class.upper() == "CRYPTO"),
+                    targets=eff_targets,
                 )
                 open_meta = {
                     "entry_time": bar_dt,
@@ -385,13 +390,16 @@ def evaluate_combination_window(
             init_risk = abs(open_state.entry_price - open_state.initial_sl)
             init_lots = max(1e-6, open_state.initial_lots)
 
-            if step.tp1_partial and step.partial_lots > 0:
+            partial_legs = step.partial_fills or (
+                [(step.partial_lots, open_state.tp1)] if step.tp1_partial and step.partial_lots > 0 else []
+            )
+            for leg_lots, leg_price in partial_legs:
                 fric_p = fee_engine.calculate_trade_friction(
                     symbol=symbol,
                     direction=open_state.direction,
-                    lots=step.partial_lots,
+                    lots=leg_lots,
                     entry_price=open_state.entry_price,
-                    exit_price=open_state.tp1,
+                    exit_price=leg_price,
                     entry_time=open_meta["entry_time"],
                     exit_time=bar_dt,
                     bar_spread_points=int(round(open_meta["entry_spread_pts"])),
@@ -400,7 +408,7 @@ def evaluate_combination_window(
                     symbol_spec=spec,
                 )
                 part_slip_cost = (
-                    float(open_meta["entry_slippage_pts"]) * spec.tick_value * step.partial_lots
+                    float(open_meta["entry_slippage_pts"]) * spec.tick_value * leg_lots
                     if open_meta["entry_slippage_pts"] > 0
                     else 0.0
                 )
@@ -415,7 +423,7 @@ def evaluate_combination_window(
                 open_meta["partial_commission"] += abs(float(fric_p["commission"]))
                 open_meta["partial_swap_cost"] += abs(float(fric_p["swap_cost"]))
                 open_meta["partial_r_weighted"] += p_net / max(1e-9, risk_usd_total)
-                open_meta["partial_lots_closed"] += step.partial_lots
+                open_meta["partial_lots_closed"] += leg_lots
                 equity += p_net
 
             if step.sl_hit or step.tp2_hit or step.time_stop_hit:
@@ -471,6 +479,8 @@ def evaluate_combination_window(
                         "exit_reason": step.exit_reason,
                         "mae_r": open_state.mae_r,
                         "mfe_r": open_state.mfe_r,
+                        "targets_hit": int(open_state.targets_hit),
+                        "targets_total": len(open_state.targets),
                     }
                 )
                 equity_curve.append(

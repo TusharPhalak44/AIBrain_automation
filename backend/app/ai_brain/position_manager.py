@@ -14,12 +14,13 @@ Runs every 10 seconds to enforce:
 import asyncio
 from datetime import datetime, timezone
 from decimal import Decimal
+import json
 import logging
 from typing import Any, Dict, List, Optional, Tuple
 import pandas as pd
 from sqlalchemy.orm import Session
 
-from backend.app.core.clock_sync import now_utc, to_ist_str
+from backend.app.core.clock_sync import mt5_epochs_to_utc, now_utc, to_ist_str
 from backend.app.db.session import SessionLocal
 from backend.app.db.models import TradeLedger
 from backend.app.mt5_bridge.connector import mt5_connector
@@ -39,6 +40,9 @@ from backend.app.execution.exit_profiles import (
     compute_next_sl_detail,
     enforce_monotonic_sl,
     evaluate_weekend_or_stale_swing,
+    ladder_floor_sl,
+    ladder_leg_lots,
+    next_ladder_target_reached,
 )
 
 logger = logging.getLogger(__name__)
@@ -207,6 +211,36 @@ def detect_profitable_reversal_signal(
     }
 
 
+def lab_exit_config(trade: Any) -> Optional[ExitProfileConfig]:
+    """Backtested exit rules stored on a Strategy Lab trade, or None for every other trade."""
+    raw = getattr(trade, "exit_profile_json", None)
+    if not raw:
+        return None
+    try:
+        return ExitProfileConfig.from_dict(json.loads(raw))
+    except Exception as exc:
+        logger.warning(f"Trade #{getattr(trade, 'id', '?')} exit profile unreadable, using the default: {exc}")
+        return None
+
+
+def lab_swing_targets(trade: Any) -> List[float]:
+    raw = getattr(trade, "targets_json", None)
+    if not raw:
+        return []
+    try:
+        return [float(t) for t in json.loads(raw) if float(t) > 0]
+    except Exception:
+        return []
+
+
+def bars_since_open(df: Optional[pd.DataFrame], opened_at_utc: Optional[datetime]) -> int:
+    """Closed bars that started after the trade opened (weekend hours do not count)."""
+    if df is None or opened_at_utc is None or "time" not in df.columns:
+        return 0
+    opened = opened_at_utc if opened_at_utc.tzinfo is not None else opened_at_utc.replace(tzinfo=timezone.utc)
+    return int((pd.Series(mt5_epochs_to_utc(df["time"])) >= pd.Timestamp(opened)).sum())
+
+
 class PositionManager:
     """Monitors live active positions and executes institutional trade protection rules."""
 
@@ -351,7 +385,7 @@ class PositionManager:
         if not mt5_connector.is_connected:
             return []
 
-        cfg = (
+        base_cfg = (
             exit_profile
             if isinstance(exit_profile, ExitProfileConfig)
             else (ExitProfileConfig.from_dict(exit_profile) if exit_profile else self._default_exit_profile)
@@ -396,6 +430,11 @@ class PositionManager:
                     pos = pos_map.get(trade.position_id)
                     if not pos:
                         continue
+
+                    # Strategy Lab trades carry the exit rules they were backtested with
+                    lab_cfg = lab_exit_config(trade)
+                    cfg = lab_cfg or base_cfg
+                    lab_targets = lab_swing_targets(trade)
 
                     entry_p = float(pos.price_open)
                     cur_p = float(pos.price_current)
@@ -455,11 +494,11 @@ class PositionManager:
                             tp1=tp1_p,
                             tp2=tp2_p,
                             lots=float(pos.volume),
-                            initial_lots=float(pos.volume),
+                            initial_lots=float((trade.initial_lots if lab_targets else None) or pos.volume),
                             peak_r=peak_r,
                             highest_high=max(entry_p, cur_p),
                             lowest_low=min(entry_p, cur_p),
-                            tp1_hit=(trade.status == "PARTIAL_TP1"),
+                            tp1_hit=(trade.status == "PARTIAL_TP1" or (bool(lab_targets) and int(trade.targets_hit or 0) > 0)),
                             be_locked=(trade.status == "PARTIAL_TP1"),
                             parabolic_af=float(cfg.parabolic_step),
                             parabolic_sar=cur_sl if cur_sl > 0 else initial_sl,
@@ -467,6 +506,8 @@ class PositionManager:
                             symbol=sym,
                             mode=trade.mode or "SCALP",
                             is_24_7=is_crypto_24_7,
+                            targets=lab_targets,
+                            targets_hit=int(trade.targets_hit or 0) if lab_targets else 0,
                         )
                         self._profile_states[pos.ticket] = pstate
                     else:
@@ -498,11 +539,16 @@ class PositionManager:
                         cfg.trail_mode in ("ATR_CHANDELIER", "SWING_PIVOT")
                         or pstate.tp1_hit
                         or reached_tp1
+                        or (lab_cfg is not None and cfg.time_stop_bars > 0)
                     )
                     df_m15_closed: Optional[pd.DataFrame] = None
                     if need_bars:
                         try:
-                            rates = mt5.copy_rates_from_pos(sym, mt5.TIMEFRAME_M15, 0, 60)
+                            bars_tf, bars_n = mt5.TIMEFRAME_M15, 60
+                            if lab_cfg is not None:
+                                bars_tf = getattr(mt5, f"TIMEFRAME_{trade.signal_tf or 'M15'}", mt5.TIMEFRAME_M15)
+                                bars_n = max(60, int(cfg.time_stop_bars) + 5)
+                            rates = mt5.copy_rates_from_pos(sym, bars_tf, 0, bars_n)
                             if rates is not None and len(rates) >= 20:
                                 df_all = pd.DataFrame(rates)
                                 df_m15_closed = df_all.iloc[:-1] if len(df_all) > 20 else df_all
@@ -591,6 +637,14 @@ class PositionManager:
                             current_r=current_r,
                             is_24_7=is_crypto_24_7,
                         )
+                    if (
+                        lab_cfg is not None
+                        and not ts_hit
+                        and cfg.time_stop_bars > 0
+                        and not pstate.tp1_hit
+                        and bars_since_open(df_m15_closed, trade.opened_at_utc) >= cfg.time_stop_bars
+                    ):
+                        ts_hit, ts_action, ts_reason = True, "CLOSE", "TIME_STOP_BARS"
                     if ts_hit:
                         if ts_action == "CLOSE":
                             from backend.app.mt5_bridge.order_executor import select_filling_mode
@@ -648,6 +702,88 @@ class PositionManager:
                                         "current_r": round(current_r, 2),
                                         "peak_r": round(peak_r, 2),
                                     })
+
+                    # -------------------------------------------------------------
+                    # SWING LADDER: bank a part at each swing target, stop one target behind
+                    # (the last target is the broker TP)
+                    # -------------------------------------------------------------
+                    if pstate.targets:
+                        while pstate.targets_hit < len(pstate.targets) - 1 and next_ladder_target_reached(pstate, cur_p):
+                            leg = ladder_leg_lots(
+                                pstate.initial_lots, pstate.lots, len(pstate.targets), float(vol_min), float(vol_step)
+                            )
+                            if leg > 0:
+                                from backend.app.mt5_bridge.order_executor import select_filling_mode
+
+                                leg_px = (tick.bid if is_buy else tick.ask) if tick else cur_p
+                                leg_res = mt5.order_send({
+                                    "action": mt5.TRADE_ACTION_DEAL,
+                                    "position": pos.ticket,
+                                    "symbol": sym,
+                                    "volume": float(leg),
+                                    "type": mt5.ORDER_TYPE_SELL if is_buy else mt5.ORDER_TYPE_BUY,
+                                    "price": round(leg_px, digits),
+                                    "deviation": 20,
+                                    "magic": pos.magic,
+                                    "type_filling": select_filling_mode(mt5, info),
+                                    "comment": f"SWING_TARGET_{pstate.targets_hit + 1}",
+                                })
+                                if not (leg_res and leg_res.retcode == 10009):
+                                    break  # broker refused: try the same target again next cycle
+                                pstate.lots = round(pstate.lots - leg, 4)
+                            pstate.targets_hit += 1
+                            pstate.tp1_hit = True
+                            pstate.be_locked = True
+                            modifications.append({
+                                "action": "SWING_TARGET_HIT",
+                                "trade_id": trade.id,
+                                "ticket": pos.ticket,
+                                "symbol": sym,
+                                "targets_hit": pstate.targets_hit,
+                                "targets_total": len(pstate.targets),
+                                "volume_closed": float(leg),
+                                "remaining_volume": float(pstate.lots),
+                                "current_r": round(current_r, 2),
+                            })
+
+                        if pstate.targets_hit > 0:
+                            floor_sl = enforce_monotonic_sl(
+                                trade.direction, cur_sl, ladder_floor_sl(pstate, cfg, spread_price), cur_p, digits=digits
+                            )
+                            trail_sl, _, _ = compute_next_sl_detail(
+                                position_state=pstate,
+                                bars=df_m15_closed,
+                                params=cfg,
+                                current_price=cur_p,
+                                spread_price=spread_price,
+                                digits=digits,
+                            )
+                            cands = [s for s in (floor_sl, trail_sl) if s is not None]
+                            label = f"Target {pstate.targets_hit}/{len(pstate.targets)} hit"
+                            self._hwm_cache[pos.ticket]["sl_floor_label"] = label
+                            if cands:
+                                best_sl = max(cands) if is_buy else min(cands)
+                                sl_res = mt5.order_send({
+                                    "action": mt5.TRADE_ACTION_SLTP,
+                                    "position": pos.ticket,
+                                    "symbol": sym,
+                                    "sl": best_sl,
+                                    "tp": cur_tp,
+                                })
+                                if sl_res and sl_res.retcode == 10009:
+                                    pstate.current_sl = best_sl
+                                    if cfg.trail_mode == "PARABOLIC_STEP":
+                                        pstate.parabolic_sar = best_sl
+                                    modifications.append({
+                                        "action": "RUNNER_SWING_TRAIL",
+                                        "tier_code": f"LADDER_T{pstate.targets_hit}",
+                                        "trade_id": trade.id,
+                                        "ticket": pos.ticket,
+                                        "symbol": sym,
+                                        "new_sl": best_sl,
+                                        "current_r": round(current_r, 2),
+                                    })
+                        continue
 
                     # -------------------------------------------------------------
                     # TIER 4: Configurable Scale-Out at TP1 (0/50/70%) + Runner Trail
@@ -878,6 +1014,21 @@ class PositionManager:
                         t_row.status = "PARTIAL_TP1"
                         t_row.lots = Decimal(str(act["remaining_volume"]))
                         t_row.sl = Decimal(str(act["trailed_sl"]))
+                    elif act["action"] == "SWING_TARGET_HIT":
+                        t_row.targets_hit = int(act["targets_hit"])
+                        if act["volume_closed"] > 0:
+                            t_row.status = "PARTIAL_TP1"
+                            t_row.lots = Decimal(str(act["remaining_volume"]))
+                        self._record_event({
+                            "type": "SWING_TARGET_HIT",
+                            "symbol": act["symbol"],
+                            "ticket": act["ticket"],
+                            "message": (
+                                f"Swing target {act['targets_hit']}/{act['targets_total']} reached at "
+                                f"+{act['current_r']}R, closed {act['volume_closed']:.2f} lots"
+                            ),
+                            "timestamp_ist": to_ist_str(now_utc()),
+                        })
                     elif act["action"] == "SWING_TIME_STOP_EXIT":
                         self._record_event({
                             "type": "SWING_TIME_STOP_EXIT",
@@ -941,6 +1092,8 @@ class PositionManager:
                     pos = pos_map.get(trade.position_id)
                     if not pos:
                         continue
+                    if trade.exit_profile_json:
+                        continue  # Strategy Lab trade: exits stay exactly as backtested
                     initial_sl = float(trade.initial_sl or trade.sl or 0.0)
                     entry_p = float(pos.price_open)
                     cur_p = float(pos.price_current)

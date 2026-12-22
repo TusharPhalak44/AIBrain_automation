@@ -742,6 +742,8 @@ export const api = {
       enabled_pairs?: string[];
       enabled_setups?: string[];
       timeframes?: string[];
+      research_focus?: "ALL" | "BREAKOUT_RETEST";
+      auto_demo_enabled?: boolean;
       cycle_interval_sec?: number;
     }) =>
       request<any>("/api/ai-research/config", {

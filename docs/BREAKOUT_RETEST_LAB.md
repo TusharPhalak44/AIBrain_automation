@@ -1,0 +1,41 @@
+# Breakout-retest strategies in the Strategy Lab
+
+## Rules of a strategy
+
+- **Entry:** a candle closes beyond the highest high (or lowest low) of the last N candles. The first pullback to that
+  level within `retest_bars`, closing back in the breakout direction, is the entry. A second touch is ignored.
+- **Indicators:** the enabled base setups take turns supplying 1 to 3 confirming filters. Liquidity Sweep gives candle
+  strength with ADX or volume, Session Breakout gives London/NY hours, EMA Pullback gives the higher-timeframe trend with
+  RSI, and Volatility Squeeze gives a low or middle volatility band.
+- **Targets (`SWING_LADDER`):** the next 3 to 5 swing levels beyond the entry. An equal part closes at each one. After
+  target 1 the stop moves to break-even plus costs, then follows one target behind. At the minimum lot nothing can be
+  split, so only the stop moves.
+
+## Path of a strategy
+
+1. Create (AI, or a built-in template when the AI is unavailable).
+2. In-sample backtest on about 3 years of XM bars with real costs.
+3. Walk-forward test on unseen periods, with statistical corrections for the number of ideas tried.
+4. Drawdown, monthly concentration, parameter stability and cost stress checks, then one run on the sealed holdout.
+5. PASS: `BACKTEST_PASSED` moves to `DEMO` automatically (`auto_demo_enabled`, DEMO account only).
+   Positive but unproven: `PROBATION` at 0.25x risk, minimum lot, one open trade.
+6. Retired after 20 closed DEMO trades with a negative average.
+
+## Settings
+
+`ai_research_config.research_focus` (`ALL` or `BREAKOUT_RETEST`) and `auto_demo_enabled`, both in the Strategy Lab under
+"What the AI works on".
+
+## Fixed along the way
+
+- Each H4 candle was stored twice, one hour apart. The copy is now dropped when bars are loaded (files are unchanged).
+- Lab trades were managed live with the default exits instead of the ones they were backtested with.
+- The live signal check used fewer bars than the backtest, and a different timeframe's ATR for the minimum stop.
+- Pausing or retiring a strategy did not stop it from sending orders.
+- An idea tested on one market was refused as a duplicate on every other market.
+- Factory stage 4 judged each candidate on another candidate's plan rejections.
+
+## Known limit
+
+The minimum gold and silver lot can risk more than the account's risk setting allows. The lot sizer then refuses the
+order (`RISK_REJECTED`), and the strategy card shows "Too large for your account right now".

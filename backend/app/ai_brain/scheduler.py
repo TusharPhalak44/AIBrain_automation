@@ -1519,6 +1519,13 @@ class LiveIntervalScheduler:
                     if _tf_k not in _radar_tfs and _tf_df is not None:
                         _radar_tfs[_tf_k] = _tf_df
 
+                # Swing-target strategies look back further than the default 150 bars
+                if not custom_timeframe_dfs:
+                    for _tf_k in _promo_mgr.active_signal_timeframes(db, symbol):
+                        _deep = await market_packet_compiler.fetch_timeframe_bars(symbol, _tf_k, count=400)
+                        if _deep is not None and len(_deep) > 0:
+                            _radar_tfs[_tf_k] = _deep
+
                 _pkt_spread = int(getattr(packet, "spread_points", 20) or 20) if packet else 20
                 _pkt_htf = (getattr(packet, "htf_bias_consensus", None) or {}).get("consensus", "NEUTRAL") if packet else "NEUTRAL"
                 _pkt_atr = 0.0

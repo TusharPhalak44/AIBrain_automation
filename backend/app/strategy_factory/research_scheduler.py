@@ -57,8 +57,10 @@ from backend.app.strategy_factory.research_memory import (
 )
 from backend.app.strategy_factory.strategy_wallet import (
     add_passing_strategy_to_wallet,
+    activate_passed_wallet_strategies,
     evaluate_wallet_demo_retirement,
 )
+from backend.app.strategy_factory import breakout_retest
 from backend.app.strategy_factory.search_space import CombinationSpec
 from backend.app.strategy_factory.strategy_generator import (
     LLMProposalError,
@@ -909,6 +911,12 @@ def mark_blocked_no_data_proposals(db: Session) -> List[int]:
     return marked_ids
 
 
+def _wallet_display_name(db: Session, spec: CombinationSpec) -> str:
+    """Readable strategy name: the AI's own name when it invented the setup, else pair + timeframe + setup id."""
+    inv = db.query(AIInventedSetup).filter(AIInventedSetup.family_id == spec.strategy_id).first()
+    return str(inv.name) if inv is not None and inv.name else f"{spec.symbol} {spec.signal_tf} {spec.strategy_id}"
+
+
 def execute_proposal_in_factory(
     db: Session,
     proposal: AIStrategyProposal,
@@ -1203,6 +1211,8 @@ def execute_proposal_in_factory(
     ]
     did_pass = bool(combo and combo.id in passed_ids)
 
+    from backend.app.strategy_factory.strategy_wallet import collect_backtest_details
+
     # Record every factory verdict into strategy_research_log (research_memory)
     try:
         wf_row = (
@@ -1264,12 +1274,14 @@ def execute_proposal_in_factory(
                 timeframe=spec.signal_tf,
                 strategy_id=spec.strategy_id,
                 dsl_hash=dsl_hash_key,
-                name=f"{spec.symbol} {spec.signal_tf} {spec.strategy_id}",
+                name=_wallet_display_name(db, spec),
                 spec_json=spec.canonical_json(),
                 pf=float(metric_row.profit_factor) if metric_row is not None else 0.0,
                 expectancy_r=float(metric_row.expectancy_r) if metric_row is not None else 0.0,
                 max_dd_pct=float(metric_row.max_dd_pct) if metric_row is not None else 0.0,
                 trades=int(metric_row.trades) if metric_row is not None else 0,
+                details=collect_backtest_details(db, combo.id, int(res["run_id"])),
+                auto_demo=bool(getattr(get_or_create_research_config(db), "auto_demo_enabled", True)),
             )
         elif probation_ok:
             add_probation_strategy_to_wallet(
@@ -1280,15 +1292,17 @@ def execute_proposal_in_factory(
                 timeframe=spec.signal_tf,
                 strategy_id=spec.strategy_id,
                 dsl_hash=dsl_hash_key,
-                name=f"{spec.symbol} {spec.signal_tf} {spec.strategy_id}",
+                name=_wallet_display_name(db, spec),
                 spec_json=spec.canonical_json(),
                 pf=float(wf_row.profit_factor or 0.0),
                 expectancy_r=float(wf_row.expectancy_r or 0.0),
                 max_dd_pct=float(wf_row.max_dd_pct or 0.0),
                 trades=int(wf_row.trades or 0),
+                details=collect_backtest_details(db, combo.id, int(res["run_id"])),
             )
     except Exception as mem_exc:
-        logger.debug(f"research_memory/wallet log skipped: {mem_exc}")
+        db.rollback()
+        logger.warning(f"Saving the verdict or wallet entry failed for proposal #{proposal.id}: {mem_exc}")
 
     return {
         "proposal_id": proposal.id,
@@ -1356,6 +1370,12 @@ class AIResearchScheduler:
                         evaluate_wallet_demo_retirement(db)
                     except Exception as w_exc:
                         logger.debug(f"Wallet demo retirement check note: {w_exc}")
+                    # Start strategies that passed every test on the DEMO account (never LIVE)
+                    try:
+                        activate_passed_wallet_strategies(db)
+                    except Exception as a_exc:
+                        db.rollback()
+                        logger.warning(f"DEMO activation of passed strategies failed: {a_exc}")
                     # Once-daily Telegram digest when UTC hour >= configured hour
                     digest_hour = max(0, min(23, int(getattr(cfg, "daily_digest_hour_utc", 21) or 21)))
                     if now.hour >= digest_hour and cfg.last_digest_sent_date_utc != today_str:
@@ -1470,6 +1490,20 @@ class AIResearchScheduler:
         for fid in kept_families:
             if fid not in setups:
                 setups.append(fid)
+
+        # Breakout-retest focus: every automatic cycle invents a retest strategy on one of the base setups
+        focus = breakout_retest.normalize_focus(getattr(cfg, "research_focus", None))
+        base_setup: Optional[str] = None
+        if (
+            focus == breakout_retest.FOCUS_BREAKOUT_RETEST
+            and override_raw_spec is None
+            and override_dsl_raw is None
+        ):
+            cycle_mode = "NEW_SETUP"
+            base_setup = breakout_retest.pick_base_setup(
+                setups,
+                db.query(func.count(AIStrategyProposal.id)).filter(AIStrategyProposal.created_by == "LLM_NEW_SETUP").scalar() or 0,
+            )
 
         # Decide cycle mode: NEW_SETUP (default 30% budget) vs TUNE existing (70% budget)
         eff_mode = (
@@ -1649,6 +1683,10 @@ class AIResearchScheduler:
                     target_symbol = str(override_dsl_raw.get("symbol") or target_symbol).upper()
                     target_tf = str(override_dsl_raw.get("signal_tf") or target_tf).upper()
                 new_reason = f"[NEW_SETUP {getattr(cfg, 'new_setup_budget_pct', 30)}% budget] {selection_reason}"
+                if base_setup:
+                    new_reason = (
+                        f"[BREAKOUT_RETEST + {breakout_retest.BASE_SETUP_CONFLUENCE[base_setup]['label']}] {selection_reason}"
+                    )
                 proposal, invented_setup_obj = self.generator.generate_new_setup_proposal(
                     db,
                     target_symbol=target_symbol,
@@ -1658,6 +1696,7 @@ class AIResearchScheduler:
                     selection_reason=new_reason,
                     override_dsl_raw=override_dsl_raw,
                     sample_df=ready_sample_df,
+                    base_setup=base_setup,
                 )
                 target_setup = proposal.setup_type
             else:

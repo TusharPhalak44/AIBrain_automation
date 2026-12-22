@@ -2,9 +2,9 @@
 
 Allows the LLM to compose genuinely NEW strategy setup families per pair out of
 strictly whitelisted, causal (past-only) building blocks:
-  - Entry triggers (8 causal families: EMA_CROSS, PRICE_BREAKOUT, SWEEP_RECLAIM,
+  - Entry triggers (9 causal families: EMA_CROSS, PRICE_BREAKOUT, SWEEP_RECLAIM,
     PULLBACK_TO_EMA, DONCHIAN_SQUEEZE_BREAK, RSI_MEAN_REVERT, INSIDE_BAR_BREAKOUT,
-    RANGE_BREAKOUT)
+    RANGE_BREAKOUT, BREAKOUT_RETEST)
   - Confirming filters (0..4 causal filters AND-combined: HTF_EMA_TREND, ADX_MIN,
     ATR_REGIME, RSI_RANGE, BODY_STRENGTH, VOLUME_SPIKE, SESSION_FILTER)
   - SL / TP / Exit profiles mapped directly onto Phase 3/4 `SLRule`, `TPRule`, `ExitProfile`.
@@ -49,6 +49,7 @@ TRIGGER_KINDS = (
     "RSI_MEAN_REVERT",
     "INSIDE_BAR_BREAKOUT",
     "RANGE_BREAKOUT",
+    "BREAKOUT_RETEST",
 )
 
 FILTER_KINDS = (
@@ -66,6 +67,7 @@ VALID_TFS = ("M5", "M15", "M30", "H1", "H4", "D1")
 VALID_HTFS = ("NONE", "H1", "H2", "H4", "D1")
 VALID_TRAILS = ("HWM_TIERS", "ATR_CHANDELIER", "SWING_PIVOT", "PARABOLIC_STEP")
 SWING_TARGET_LOOKBACK_DEFAULT = 20
+_LADDER_FIELDS = ("ladder_max_targets", "ladder_lookback", "ladder_min_gap_r")
 
 
 class EntryTriggerBlock(BaseModel):
@@ -80,6 +82,7 @@ class EntryTriggerBlock(BaseModel):
         "RSI_MEAN_REVERT",
         "INSIDE_BAR_BREAKOUT",
         "RANGE_BREAKOUT",
+        "BREAKOUT_RETEST",
     ]
     # Bounded parameters used selectively per trigger kind
     fast_ema: int = Field(default=9, ge=3, le=50)
@@ -95,6 +98,8 @@ class EntryTriggerBlock(BaseModel):
     overbought: float = Field(default=70.0, ge=55.0, le=90.0)
     min_mother_atr_mult: float = Field(default=0.8, ge=0.3, le=3.0)
     close_confirm: bool = True
+    # BREAKOUT_RETEST: closed bars allowed between the breakout close and its first retest
+    retest_bars: int = Field(default=12, ge=2, le=40)
 
     @model_validator(mode="after")
     def _check_ordering(self) -> "EntryTriggerBlock":
@@ -155,7 +160,7 @@ class DSLSLProfile(BaseModel):
 class DSLTPProfile(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    tp_mode: Literal["FIXED_R", "SWING_TARGET"] = "FIXED_R"
+    tp_mode: Literal["FIXED_R", "SWING_TARGET", "SWING_LADDER"] = "FIXED_R"
     tp1_r: float = Field(default=1.5, ge=0.8, le=4.0)
     tp2_r: float = Field(default=2.8, ge=1.2, le=8.0)
     partial_pct_at_tp1: int = Field(default=50, ge=0, le=90)
@@ -163,6 +168,11 @@ class DSLTPProfile(BaseModel):
     # (fallback to tp1_r when no swing lies beyond entry). Excluded from the logic hash at its
     # default so pre-existing family ids are unchanged.
     swing_target_lookback: int = Field(default=SWING_TARGET_LOOKBACK_DEFAULT, ge=5, le=100)
+    # SWING_LADDER only: scale out in equal parts at each successive swing level beyond entry.
+    # Like swing_target_lookback, these enter the logic hash only in their own mode.
+    ladder_max_targets: int = Field(default=4, ge=3, le=5)
+    ladder_lookback: int = Field(default=150, ge=40, le=300)
+    ladder_min_gap_r: float = Field(default=0.7, ge=0.5, le=2.0)
 
     @model_validator(mode="after")
     def _check_rr(self) -> "DSLTPProfile":
@@ -206,6 +216,7 @@ TRIGGER_PARAM_ALLOWLIST: Dict[str, Tuple[str, ...]] = {
     "RSI_MEAN_REVERT": ("rsi_period", "oversold", "overbought"),
     "INSIDE_BAR_BREAKOUT": ("min_mother_atr_mult",),
     "RANGE_BREAKOUT": ("lookback",),
+    "BREAKOUT_RETEST": ("lookback", "retest_bars", "atr_zone_mult"),
 }
 
 FILTER_PARAM_ALLOWLIST: Dict[str, Tuple[str, ...]] = {
@@ -227,6 +238,7 @@ SL_PARAM_ALLOWLIST: Dict[str, Tuple[str, ...]] = {
 TP_PARAM_ALLOWLIST: Dict[str, Tuple[str, ...]] = {
     "FIXED_R": ("tp1_r", "tp2_r", "partial_pct_at_tp1"),
     "SWING_TARGET": ("tp1_r", "tp2_r", "partial_pct_at_tp1", "swing_target_lookback"),
+    "SWING_LADDER": ("tp1_r", "ladder_max_targets", "ladder_lookback", "ladder_min_gap_r"),
 }
 
 _EXIT_COMMON = ("be_trigger_r", "be_offset_r", "time_stop_bars", "weekend_triple_swap_exit")
@@ -282,6 +294,10 @@ def _canonical_trigger_dict(t: EntryTriggerBlock) -> Dict[str, Any]:
         base.update({"min_mother_atr_mult": round(t.min_mother_atr_mult, 2)})
     elif k == "RANGE_BREAKOUT":
         base.update({"lookback": t.lookback})
+    elif k == "BREAKOUT_RETEST":
+        base.update(
+            {"lookback": t.lookback, "retest_bars": t.retest_bars, "atr_zone_mult": round(t.atr_zone_mult, 2)}
+        )
     return base
 
 
@@ -321,6 +337,10 @@ def _canonical_tp_dict(tp: "DSLTPProfile") -> Dict[str, Any]:
     lb = d.pop("swing_target_lookback", SWING_TARGET_LOOKBACK_DEFAULT)
     if tp.tp_mode == "SWING_TARGET" and lb != SWING_TARGET_LOOKBACK_DEFAULT:
         d["swing_target_lookback"] = lb
+    ladder = {k: d.pop(k) for k in _LADDER_FIELDS}
+    if tp.tp_mode == "SWING_LADDER":
+        ladder["ladder_min_gap_r"] = round(float(ladder["ladder_min_gap_r"]), 2)
+        d = {"tp_mode": d["tp_mode"], "tp1_r": d["tp1_r"], **ladder}
     return d
 
 
@@ -424,6 +444,11 @@ def describe_dsl_plain_english(spec: SetupDSLSpec) -> str:
         trig = f"RSI({t.rsi_period}) rebounds from oversold <{t.oversold:.0f} or overbought >{t.overbought:.0f}"
     elif t.kind == "INSIDE_BAR_BREAKOUT":
         trig = f"Inside bar breaks mother candle (mother range ≥ {t.min_mother_atr_mult:.1f}×ATR)"
+    elif t.kind == "BREAKOUT_RETEST":
+        trig = (
+            f"Close breaks the {t.lookback}-bar high/low, then the first retest of that level within "
+            f"{t.retest_bars} bars (±{t.atr_zone_mult:.2f}×ATR) holds and closes back in the breakout direction"
+        )
     else:
         trig = f"Breakout beyond {t.lookback}-bar consolidation range"
 
@@ -465,6 +490,11 @@ def describe_dsl_plain_english(spec: SetupDSLSpec) -> str:
     else:
         tp1_text = f"TP1={tp.tp1_r:.1f}R"
     tp_part = f"{tp1_text} ({tp.partial_pct_at_tp1}% partial), TP2={tp.tp2_r:.1f}R"
+    if tp.tp_mode == "SWING_LADDER":
+        tp_part = (
+            f"Targets=next {tp.ladder_max_targets} swing levels from the last {tp.ladder_lookback} bars, equal part "
+            f"closed at each, stop follows one target behind (first target {tp.tp1_r:.1f}R when no swing exists)"
+        )
     trail = spec.exit_profile.trail_mode
     if trail == "ATR_CHANDELIER":
         trail = f"ATR_CHANDELIER {spec.exit_profile.chandelier_atr_mult:.1f}×ATR"
@@ -649,6 +679,12 @@ def normalize_dsl_setup(raw: Any, *, legacy: bool = False) -> DSLNormalizationRe
         if mapped_mode != work["mode"]:
             warnings.append(f"MODE_NORMALIZED: mode={work['mode']!r} -> {mapped_mode}")
         work["mode"] = mapped_mode
+
+    # Orders are placed at the signal bar's close, so stop-order wording from the LLM means MARKET here.
+    if work.get("entry_type") is not None and str(work["entry_type"]) not in ("MARKET", "LIMIT"):
+        raw_entry = str(work["entry_type"]).strip().upper()
+        work["entry_type"] = "LIMIT" if "LIMIT" in raw_entry and "STOP" not in raw_entry else "MARKET"
+        warnings.append(f"ENTRY_TYPE_NORMALIZED: {raw_entry[:24]!r} -> {work['entry_type']}")
 
     for key, model in (("sl_profile", DSLSLProfile), ("tp_profile", DSLTPProfile), ("exit_profile", DSLExitProfile)):
         blk = work.get(key)
@@ -835,6 +871,12 @@ class DSLStrategyAdapter:
                 if isinstance(_v, (int, float)) and int(_v) > _max_p:
                     _max_p = int(_v)
         self.min_bars = max(65, _max_p + 20)
+        if spec.entry_trigger.kind == "BREAKOUT_RETEST":
+            self.min_bars = max(
+                self.min_bars, spec.entry_trigger.lookback + spec.entry_trigger.retest_bars + 20
+            )
+        if spec.tp_profile.tp_mode == "SWING_LADDER":
+            self.min_bars = max(self.min_bars, spec.tp_profile.ladder_lookback + 5)
         # Expose bounded tunable parameters for subsequent 70% tuning cycles on KEPT families
         self.params_schema: Dict[str, Dict[str, Any]] = {
             "atr_sl_mult": {
@@ -990,6 +1032,40 @@ class DSLStrategyAdapter:
                 return "SELL"
             return None
 
+        if t.kind == "BREAKOUT_RETEST":
+            return self._breakout_retest(df, cur_atr, lb)
+
+        return None
+
+    def _breakout_retest(self, df: pd.DataFrame, cur_atr: float, lb: int) -> Optional[str]:
+        """First retest of a freshly broken N-bar extreme that holds: polarity flip confirmed on the closed bar."""
+        t = self.spec.entry_trigger
+        o, h, l, c = (df[k].to_numpy(dtype=float) for k in ("open", "high", "low", "close"))
+        last = len(c) - 1
+        tol = cur_atr * float(t.atr_zone_mult)
+        bullish = c[last] > o[last]
+        for back in range(1, int(t.retest_bars) + 1):
+            b = last - back
+            if b - lb < 1:
+                return None
+            if bullish:
+                lvl = float(h[b - lb : b].max())
+                if (
+                    c[b] > lvl >= c[b - 1]
+                    and c[last] > lvl
+                    and lvl - 2.0 * tol <= l[last] <= lvl + tol
+                    and (back == 1 or l[b + 1 : last].min() > lvl + tol)
+                ):
+                    return "BUY"
+            elif c[last] < o[last]:
+                lvl = float(l[b - lb : b].min())
+                if (
+                    c[b] < lvl <= c[b - 1]
+                    and c[last] < lvl
+                    and lvl - tol <= h[last] <= lvl + 2.0 * tol
+                    and (back == 1 or h[b + 1 : last].max() < lvl - tol)
+                ):
+                    return "SELL"
         return None
 
     def _passes_filters(self, df: pd.DataFrame, direction: str, cur_atr: float) -> bool:
@@ -1068,6 +1144,7 @@ class DSLStrategyAdapter:
             t.lookback if "lookback" in t_used else 0,
             t.slow_ema if "slow_ema" in t_used else 0,
             t.trend_ema if "trend_ema" in t_used else 0,
+            t.lookback + t.retest_bars if t.kind == "BREAKOUT_RETEST" else 0,
             self.spec.sl_profile.atr_period,
             self.spec.sl_profile.swing_lookback if self.spec.sl_profile.sl_mode == "SWING_STRUCTURE" else 0,
             max((f.ema_period for f in self.spec.filters if f.kind == "HTF_EMA_TREND"), default=20),
@@ -1198,7 +1275,8 @@ def build_dsl_catalog_prompt_text() -> str:
         "  SWEEP_RECLAIM(lookback 5..100, wick_ratio_min 0.10..0.85), PULLBACK_TO_EMA(trend_ema 20..200, atr_zone_mult 0.1..2.0),\n"
         "  DONCHIAN_SQUEEZE_BREAK(lookback 5..100, bb_std 1.2..3.5, kc_mult 0.8..3.0),\n"
         "  RSI_MEAN_REVERT(rsi_period 5..28, oversold 10..45, overbought 55..90),\n"
-        "  INSIDE_BAR_BREAKOUT(min_mother_atr_mult 0.3..3.0), RANGE_BREAKOUT(lookback 5..100).\n"
+        "  INSIDE_BAR_BREAKOUT(min_mother_atr_mult 0.3..3.0), RANGE_BREAKOUT(lookback 5..100),\n"
+        "  BREAKOUT_RETEST(lookback 5..100, retest_bars 2..40, atr_zone_mult 0.1..2.0).\n"
         f"- filters (0 to 4 items, AND-combined): {list(FILTER_KINDS)}\n"
         "  Params: HTF_EMA_TREND(ema_period 10..200), ADX_MIN(period 5..30, min_adx 8..50),\n"
         "  ATR_REGIME(period 5..30, min_atr_pct 0..85, max_atr_pct 15..100),\n"
@@ -1212,7 +1290,9 @@ def build_dsl_catalog_prompt_text() -> str:
         "  sl_mode SWING_STRUCTURE -> {atr_period 7..28, sl_buffer_atr 0..1.0, swing_lookback 5..40}\n"
         "- tp_profile: tp_mode FIXED_R -> {tp1_r 0.8..4.0, tp2_r 1.2..8.0, partial_pct_at_tp1 0|50|70};\n"
         "  tp_mode SWING_TARGET -> same plus swing_target_lookback 5..100 (TP1 = most recent opposing swing\n"
-        "  high/low beyond entry within that many bars; tp1_r is the fallback when none exists).\n"
+        "  high/low beyond entry within that many bars; tp1_r is the fallback when none exists);\n"
+        "  tp_mode SWING_LADDER -> {tp1_r, ladder_max_targets 3..5, ladder_lookback 40..300, ladder_min_gap_r 0.5..2.0}\n"
+        "  (equal part closed at each successive swing level, stop follows one target behind).\n"
         f"- exit_profile: {{trail_mode: {list(VALID_TRAILS)}, be_trigger_r 0.3..2.0, be_offset_r 0..0.5, time_stop_bars 0..120, weekend_triple_swap_exit bool}}\n"
         "  plus chandelier_atr_mult 1..5 ONLY when trail_mode=ATR_CHANDELIER.\n"
     )

@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 
 from backend.app.core.clock_sync import now_utc, to_ist_str
 from backend.app.db.models import (
+    AppSettings,
     AIInventedSetup,
     AIStrategyProposal,
     Combination,
@@ -28,6 +29,7 @@ from backend.app.db.models import (
 )
 from backend.app.db.session import get_db
 from backend.app.execution.strategy_adapters import list_strategies
+from backend.app.strategy_factory.breakout_retest import RESEARCH_FOCUSES
 from backend.app.strategy_factory.factory import FACTORY_MAX_STATUS
 from backend.app.strategy_factory.metrics import MIN_EVIDENCE_TRADES, cap_profit_factor
 from backend.app.strategy_factory.setup_dsl import describe_dsl_plain_english, normalize_dsl_setup
@@ -68,6 +70,8 @@ class ResearchConfigUpdateSchema(BaseModel):
     enabled_pairs: Optional[List[str]] = None
     enabled_setups: Optional[List[str]] = None
     timeframes: Optional[List[str]] = None
+    research_focus: Optional[str] = Field(None, description="ALL | BREAKOUT_RETEST")
+    auto_demo_enabled: Optional[bool] = None
     cycle_interval_sec: Optional[int] = Field(None, ge=15, le=3600)
 
 
@@ -325,6 +329,9 @@ def get_ai_research_status(db: Session = Depends(get_db)) -> Dict[str, Any]:
         "auto_test_proposals": bool(cfg.auto_test_proposals),
         "allow_cross_asset_setups": allow_cross,
         "cycle_interval_sec": int(cfg.cycle_interval_sec or 300),
+        "research_focus": str(cfg.research_focus or "ALL"),
+        "auto_demo_enabled": bool(cfg.auto_demo_enabled),
+        "active_account_type": str(getattr(db.query(AppSettings).filter_by(id=1).first(), "active_account_type", None) or "DEMO").upper(),
         "enabled_pairs": pairs,
         "enabled_setups": setups,
         "timeframes": timeframes,
@@ -370,6 +377,13 @@ def update_ai_research_config(payload: ResearchConfigUpdateSchema, db: Session =
         cfg.auto_test_proposals = bool(payload.auto_test_proposals)
     if payload.allow_cross_asset_setups is not None:
         cfg.allow_cross_asset_setups = bool(payload.allow_cross_asset_setups)
+    if payload.research_focus is not None:
+        focus = payload.research_focus.strip().upper()
+        if focus not in RESEARCH_FOCUSES:
+            raise HTTPException(status_code=422, detail=f"research_focus must be one of {list(RESEARCH_FOCUSES)}.")
+        cfg.research_focus = focus
+    if payload.auto_demo_enabled is not None:
+        cfg.auto_demo_enabled = bool(payload.auto_demo_enabled)
     if payload.enabled_pairs is not None and len(payload.enabled_pairs) > 0:
         cfg.enabled_pairs_json = json.dumps([str(p).strip().upper() for p in payload.enabled_pairs if str(p).strip()])
     if payload.enabled_setups is not None and len(payload.enabled_setups) > 0:
@@ -1069,7 +1083,8 @@ def get_strategy_wallet(
 @router.post("/wallet/{wallet_id}/toggle")
 def toggle_wallet_demo(wallet_id: int, db: Session = Depends(get_db)) -> Dict[str, Any]:
     """Toggle DEMO execution on/off for a Strategy Wallet entry (never touches LIVE)."""
-    from backend.app.strategy_factory.strategy_wallet import serialize_wallet_row
+    from backend.app.strategy_factory.promotion_manager import get_combination_status
+    from backend.app.strategy_factory.strategy_wallet import serialize_wallet_row, start_wallet_strategy_on_demo
 
     row = db.query(StrategyWallet).filter(StrategyWallet.id == wallet_id).first()
     if row is None:
@@ -1077,10 +1092,13 @@ def toggle_wallet_demo(wallet_id: int, db: Session = Depends(get_db)) -> Dict[st
     if row.status == "RETIRED":
         raise HTTPException(status_code=400, detail="Retired wallet strategy cannot be re-enabled.")
     row.demo_enabled = not bool(row.demo_enabled)
-    row.status = "DEMO_ACTIVE" if row.demo_enabled else "DEMO_PAUSED"
+    on_trial = bool(row.combination_id) and get_combination_status(db, int(row.combination_id)) == "PROBATION"
+    row.status = ("PROBATION" if on_trial else "DEMO_ACTIVE") if row.demo_enabled else "DEMO_PAUSED"
     row.live_enabled = False
     row.updated_at_utc = now_utc()
     db.commit()
+    if row.demo_enabled:
+        start_wallet_strategy_on_demo(db, row, actor="operator")
     db.refresh(row)
     return {"status": "UPDATED", "item": serialize_wallet_row(row)}
 
@@ -1092,7 +1110,7 @@ def retire_wallet_entry(
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     """Retire a Strategy Wallet entry from DEMO execution."""
-    from backend.app.strategy_factory.strategy_wallet import serialize_wallet_row
+    from backend.app.strategy_factory.strategy_wallet import record_wallet_retirement, serialize_wallet_row
 
     row = db.query(StrategyWallet).filter(StrategyWallet.id == wallet_id).first()
     if row is None:
@@ -1101,6 +1119,7 @@ def retire_wallet_entry(
     row.demo_enabled = False
     row.live_enabled = False
     row.retire_reason = reason[:300]
+    record_wallet_retirement(db, row, actor="operator")
     row.updated_at_utc = now_utc()
     db.commit()
     db.refresh(row)

@@ -228,6 +228,10 @@ def init_db(bind_engine=None) -> None:
                 ("order_comment_hash", "VARCHAR(32) NULL"),
                 ("combination_id", "INT NULL"),
                 ("feature_snapshot_id", "INT NULL"),
+                ("targets_json", "TEXT NULL"),
+                ("targets_hit", "INT NOT NULL DEFAULT 0"),
+                ("exit_profile_json", "TEXT NULL"),
+                ("signal_tf", "VARCHAR(8) NULL"),
             ]:
                 try:
                     conn.execute(text(f"ALTER TABLE trade_ledger ADD COLUMN {col} {col_type};"))
@@ -335,12 +339,20 @@ def init_db(bind_engine=None) -> None:
                 ("dq_blocked_pairs_json", "TEXT NULL"),
                 ("new_setup_budget_pct", "INT DEFAULT 30"),
                 ("daily_token_budget", "INT DEFAULT 100000"),
+                ("research_focus", "VARCHAR(24) NOT NULL DEFAULT 'ALL'"),
+                ("auto_demo_enabled", "BOOLEAN NOT NULL DEFAULT TRUE"),
             ]:
                 try:
                     conn.execute(text(f"ALTER TABLE ai_research_config ADD COLUMN {col} {col_type};"))
                     conn.commit()
                 except Exception:
                     pass
+            # strategy_wallet out-of-sample details for the strategy cards
+            try:
+                conn.execute(text("ALTER TABLE strategy_wallet ADD COLUMN backtest_json TEXT NULL;"))
+                conn.commit()
+            except Exception:
+                pass
             # risk_governor_state operator-resume marker for the losing-streak stop
             try:
                 conn.execute(text("ALTER TABLE risk_governor_state ADD COLUMN loss_streak_reset_at_utc DATETIME NULL;"))

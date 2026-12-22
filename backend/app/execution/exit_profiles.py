@@ -19,10 +19,10 @@ Plan Section 4.5:
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import math
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 import pandas as pd
 
 from backend.app.strategy_lab.indicators import atr as calc_atr, swing_highs, swing_lows
@@ -66,6 +66,9 @@ class PositionState:
     symbol: str = ""
     mode: str = "SCALP"
     is_24_7: bool = False
+    # Swing-by-swing scale-out targets, nearest first (empty = classic TP1/TP2 position)
+    targets: List[float] = field(default_factory=list)
+    targets_hit: int = 0
 
 
 @dataclass
@@ -129,6 +132,8 @@ class ExitStepResult:
     sl_changed: bool = False
     tier_code: str = "TIER_0"
     sl_floor_label: str = "Initial SL"
+    # (lots, price) for every scale-out leg filled on this bar (swing-ladder positions only)
+    partial_fills: List[Tuple[float, float]] = field(default_factory=list)
 
     def to_legacy_dict(self) -> Dict[str, Any]:
         """Dict representation compatible with `simulate_position_manager_bar_step` callers."""
@@ -248,6 +253,45 @@ def _compute_hwm_raw_candidate(
         return None, "TIER_0", "Initial SL"
 
     return raw_sl, tier_code, label
+
+
+def ladder_leg_lots(
+    initial_lots: float,
+    remaining_lots: float,
+    n_targets: int,
+    volume_min: float = 0.01,
+    volume_step: float = 0.01,
+) -> float:
+    """Lots to bank at one intermediate swing target (equal parts, last part rides to the final target).
+
+    Returns 0.0 when the position is too small to split: the stop then ratchets without a partial close.
+    """
+    step = max(1e-9, float(volume_step))
+    vmin = float(volume_min)
+    leg = math.floor(float(initial_lots) / max(1, int(n_targets)) / step + 1e-9) * step
+    leg = max(vmin, leg)
+    if float(remaining_lots) - leg < vmin - 1e-9:
+        return 0.0
+    return round(leg, 4)
+
+
+def ladder_floor_sl(state: PositionState, params: ExitProfileConfig, spread_price: float = 0.0) -> Optional[float]:
+    """Stop level owed after `targets_hit` swing targets: break-even after the first, then one target behind."""
+    hit = int(state.targets_hit or 0)
+    if hit <= 0 or not state.targets:
+        return None
+    if hit >= 2:
+        return float(state.targets[min(hit, len(state.targets)) - 2])
+    be_buf = float(spread_price) + float(params.be_offset_r) * abs(state.entry_price - state.initial_sl)
+    return state.entry_price + be_buf if (state.direction or "").upper() == "BUY" else state.entry_price - be_buf
+
+
+def next_ladder_target_reached(state: PositionState, best_price: float) -> bool:
+    """True when `best_price` has reached the next unfilled swing target."""
+    if state.targets_hit >= len(state.targets):
+        return False
+    tgt = float(state.targets[state.targets_hit])
+    return best_price >= tgt if (state.direction or "").upper() == "BUY" else 0.0 < best_price <= tgt
 
 
 def _latest_atr(bars: Optional[pd.DataFrame], period: int) -> float:
@@ -664,9 +708,53 @@ def step_exit_profile(
                     res.tier_code = ts_reason
                     res.sl_floor_label = "+0.50R Swap Lock"
 
-    # 4. TP1 Scale-Out (0% / 50% / 70%) or Micro-Lot +0.75R Lock
+    # 4a. Swing-ladder scale-out: bank a part at every swing target reached, then ratchet the stop behind it
+    if state.targets:
+        hits_before = int(state.targets_hit)
+        while next_ladder_target_reached(state, bar_high if is_buy else bar_low):
+            tgt = float(state.targets[state.targets_hit])
+            state.targets_hit += 1
+            state.tp1_hit = True
+            state.be_locked = True
+            if state.targets_hit >= len(state.targets):
+                res.tp2_hit = True
+                res.exit_price = tgt
+                res.exit_reason = "TP_HIT"
+                res.closed_lots = float(state.lots)
+                res.tier_code = f"LADDER_T{state.targets_hit}"
+                return res
+            leg = ladder_leg_lots(state.initial_lots, state.lots, len(state.targets), volume_min, volume_step)
+            if leg > 0:
+                res.partial_fills.append((leg, tgt))
+                res.tp1_partial = True
+                res.partial_lots = round(res.partial_lots + leg, 4)
+                state.lots = round(float(state.lots) - leg, 4)
+        floor_raw = ladder_floor_sl(state, cfg, spread_price)
+        if floor_raw is not None:
+            res.tier_code = f"LADDER_T{state.targets_hit}"
+            res.sl_floor_label = f"Target {state.targets_hit}/{len(state.targets)} hit"
+            floor_sl = enforce_monotonic_sl(
+                state.direction, cur_sl, floor_raw, bar_close, digits=digits, min_stop_dist=min_stop_dist
+            )
+            if floor_sl is not None:
+                cur_sl = floor_sl
+                state.current_sl = cur_sl
+                res.new_sl = cur_sl
+                res.sl_changed = True
+            elif state.targets_hit > hits_before and (
+                (is_buy and floor_raw > cur_sl and bar_close <= floor_raw)
+                or ((not is_buy) and floor_raw < cur_sl and bar_close >= floor_raw)
+            ):
+                # Price reached the target and closed back through the ratcheted stop inside the same bar
+                res.sl_hit = True
+                res.exit_price = round(floor_raw, digits)
+                res.exit_reason = "TRAIL_SL"
+                res.closed_lots = float(state.lots)
+                return res
+
+    # 4b. TP1 Scale-Out (0% / 50% / 70%) or Micro-Lot +0.75R Lock
     is_micro = float(state.lots) < (2.0 * float(volume_min))
-    if reached_tp1 and not state.tp1_hit:
+    if (not state.targets) and reached_tp1 and not state.tp1_hit:
         state.tp1_hit = True
         state.be_locked = True
         pct = int(cfg.partial_pct_at_tp1)
@@ -729,8 +817,8 @@ def step_exit_profile(
             res.tier_code = runner_tier
             res.sl_floor_label = runner_label
 
-    # 6. TP2 Hit Check
-    if state.tp1_hit and state.tp2 > 0.0:
+    # 6. TP2 Hit Check (ladder positions exit at their last target in step 4a)
+    if (not state.targets) and state.tp1_hit and state.tp2 > 0.0:
         if (is_buy and bar_high >= state.tp2) or ((not is_buy) and bar_low <= state.tp2):
             res.tp2_hit = True
             res.exit_price = float(state.tp2)

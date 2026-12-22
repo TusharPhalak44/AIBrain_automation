@@ -783,6 +783,9 @@ class PromotionManager:
         learned_multiplier: float = 1.0,
         reason: str = "",
         now_dt: Optional[datetime] = None,
+        targets: Optional[List[float]] = None,
+        exit_profile: Optional[Dict[str, Any]] = None,
+        signal_tf: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Route a combination signal strictly according to its Phase 5 lifecycle stage.
 
@@ -922,6 +925,21 @@ class PromotionManager:
                 "reason": gate_res.primary_reason,
             }
 
+        # A strategy the user paused or retired in the wallet must not trade, whatever its lifecycle row says
+        from backend.app.db.models import StrategyWallet as _WalletModel
+
+        _wallet_rows = db.query(_WalletModel).filter(_WalletModel.combination_id == combination_id).all()
+        if _wallet_rows and not any(
+            w.demo_enabled and w.status in ("DEMO_ACTIVE", "PROBATION") for w in _wallet_rows
+        ) and status in ("DEMO", "PROBATION"):
+            return {
+                "status": "WALLET_DISABLED",
+                "dispatched": False,
+                "combination_id": combination_id,
+                "lifecycle_status": status,
+                "reason": "This strategy is paused or retired in the Strategy Lab.",
+            }
+
         # StrategyWallet PROBATION guardrails: DEMO-only (NEVER LIVE), max 1 open trade, min lot only
         from backend.app.db.models import StrategyWallet
         _wallet_row = (
@@ -982,12 +1000,18 @@ class PromotionManager:
             write_ahead=True,
             require_auto_mode=True,
             signal_source=f"FACTORY_{status}",
+            cap_tp_distance=not targets,
         )
         # Link combination_id onto created TradeLedger row if present
         if getattr(exec_res, "ledger_id", None):
             t_row = db.query(TradeLedger).filter(TradeLedger.id == exec_res.ledger_id).first()
             if t_row is not None:
                 t_row.combination_id = combination_id
+                t_row.signal_tf = signal_tf
+                if targets:
+                    t_row.targets_json = json.dumps([float(t) for t in targets])
+                if exit_profile:
+                    t_row.exit_profile_json = json.dumps(exit_profile)
                 db.commit()
 
         return {
@@ -1124,6 +1148,18 @@ class PromotionManager:
         except Exception as exc:
             logger.warning(f"Factory arbiter check failed for combination #{getattr(combo, 'id', '?')}: {exc}")
             return False, f"ARBITER_ERROR: {exc}", {}
+
+    def active_signal_timeframes(self, db: Session, symbol: str) -> List[str]:
+        """Signal timeframes of the strategies that may signal on `symbol` now (for deeper bar history)."""
+        base_u = symbol.strip().upper().rstrip("#")
+        active = {"SHADOW"} | set(ORDER_DISPATCH_STAGES)
+        return sorted(
+            {
+                str(c.signal_tf or "M15").upper()
+                for c in db.query(Combination).filter(Combination.symbol.in_([base_u, f"{base_u}#"])).all()
+                if get_combination_status(db, c.id) in active
+            }
+        )
 
     def reset_live_eval_cache(self) -> None:
         """Clear in-memory per-bar dedupe cache used by `evaluate_active_combinations_for_symbol`."""
@@ -1263,6 +1299,7 @@ class PromotionManager:
                     **{k: v for k, v in tp_dict.items() if k in TPRuleConfig.__dataclass_fields__}
                 )
                 regime_cfg = json.loads(combo.regime_filter_json or "{}") if combo.regime_filter_json else {}
+                exit_dict = json.loads(combo.exit_profile_json or "{}") if combo.exit_profile_json else {}
             except Exception as parse_err:
                 logger.warning(f"Active combination #{combo.id} config parse skipped: {parse_err}")
                 continue
@@ -1277,8 +1314,13 @@ class PromotionManager:
             if len(bars_df) < 26:
                 continue
 
-            lookback_win = max(65, int(strat_params.get("slow_ema", 50)) + 15)
-            closed_window = bars_df.iloc[-lookback_win:].reset_index(drop=True)
+            # Same window as the backtest worker: `lookback_win` past bars plus the bar that just closed
+            lookback_win = max(
+                65,
+                int(strat_params.get("slow_ema", 50)) + 15,
+                int(getattr(strat, "min_bars", 0) or 0),
+            )
+            closed_window = bars_df.iloc[-(lookback_win + 1):].reset_index(drop=True)
             bar_dt = _to_utc_dt(closed_window["time"].iloc[-1])
 
             # Per-bar dedupe so repeated scans on the same closed bar never double-log or double-send
@@ -1324,7 +1366,7 @@ class PromotionManager:
             if cur_atr <= 0:
                 cur_atr = float(m15_atr_14 or 0.0)
             if len(atr_series) >= 5:
-                vol_pct = float(np.mean(atr_series <= cur_atr) * 100.0)
+                vol_pct = float(np.mean(atr_series[-100:] <= cur_atr) * 100.0)  # 100 bars, as in the backtest
             else:
                 vol_pct = 50.0
             if vol_pct < float(regime_cfg.get("vol_pct_min", 0.0)) or vol_pct > float(regime_cfg.get("vol_pct_max", 100.0)):
@@ -1375,7 +1417,8 @@ class PromotionManager:
 
             features_i = {
                 "symbol": sym_u,
-                "m15_atr_14": float(m15_atr_14 or cur_atr),
+                # The backtest measures its minimum stop with the signal timeframe's ATR, so live does too
+                "m15_atr_14": cur_atr,
                 "atr_14_by_tf": {signal_tf: cur_atr},
                 "atr_percentile_100": vol_pct,
                 "regime": cur_regime,
@@ -1492,6 +1535,9 @@ class PromotionManager:
                 m15_atr_14=float(m15_atr_14 or cur_atr),
                 reason=f"[{combo.strategy_id} {signal_tf}] {getattr(sig, 'reason', '') or 'Factory signal'}",
                 now_dt=bar_dt if stage == "SHADOW" else now,
+                targets=list(plan.get("targets") or []),
+                exit_profile=exit_dict,
+                signal_tf=signal_tf,
             )
             outcomes.append(
                 {

@@ -895,7 +895,7 @@ class StrategyFactory:
             is_fails: List[str] = []
             if is_m["trades"] < min_is_req:
                 is_fails.append(f"INSUFFICIENT_IS_TRADES ({is_m['trades']} < {min_is_req})")
-                _dropped = dominant_plan_reject(is_out)
+                _dropped = dominant_plan_reject(rec["is_out"])
                 if _dropped:
                     is_fails.append(_dropped)
             if is_m["expectancy_r"] <= 0.0:

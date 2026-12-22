@@ -143,6 +143,24 @@ def normalize_bars_dataframe(
     return out
 
 
+_MULTI_HOUR_TF_SECONDS = {"H2": 7200, "H4": 14400, "D1": 86400}
+
+
+def drop_repeated_overlapping_bars(df: pd.DataFrame, timeframe: str) -> pd.DataFrame:
+    """Drop the second copy of a multi-hour candle that was stored again under a shifted label.
+
+    Backfills made under different broker clock offsets stored each H4 candle twice, one hour apart, so
+    every H4 indicator saw each candle twice. A copy is identical in OHLC and starts before the previous
+    candle ended; the stored files are left as they are.
+    """
+    tf_sec = _MULTI_HOUR_TF_SECONDS.get(str(timeframe).upper())
+    if tf_sec is None or len(df) < 2:
+        return df
+    gap = df["time_utc"].diff().dt.total_seconds()
+    same = (df[["open", "high", "low", "close"]].diff().abs() < 1e-9).all(axis=1)
+    return df[~(same & (gap < tf_sec))]
+
+
 class ParquetBarStore:
     """Year-partitioned Parquet historical bar store for M1..D1 UTC bars."""
 
@@ -255,6 +273,7 @@ class ParquetBarStore:
         df = pd.concat(frames, ignore_index=True)
         df["time_utc"] = pd.to_datetime(df["time_utc"], utc=True)
         df = df.drop_duplicates(subset=["time_utc"], keep="last").sort_values("time_utc")
+        df = drop_repeated_overlapping_bars(df, tf_u)
 
         if start_ts is not None:
             df = df[df["time_utc"] >= start_ts]

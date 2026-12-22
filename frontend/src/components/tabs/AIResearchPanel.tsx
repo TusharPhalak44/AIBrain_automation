@@ -20,6 +20,7 @@ import {
 import { api } from "../../services/api";
 import { fmtPf } from "../../utils/format";
 import { useToast } from "../Toast";
+import { StrategyOverview } from "./StrategyOverview";
 
 const ALL_PAIRS = [
   "GOLD#",
@@ -88,8 +89,10 @@ export const AIResearchPanel: React.FC<AIResearchPanelProps> = ({ onLifecycleCha
     "crypto_volatility_squeeze_v1",
   ]);
 
+  const [showAdvanced, setShowAdvanced] = useState(false);
+
   // Sub-panel tabs inside Auto-Research
-  const [viewMode, setViewMode] = useState<"HEATMAP" | "SETUPS" | "QUEUE" | "NOTEBOOK" | "WALLET" | "RULES">(
+  const [viewMode, setViewMode] = useState<"HEATMAP" | "SETUPS" | "QUEUE" | "NOTEBOOK" | "RULES">(
     rulesOnly ? "RULES" : "HEATMAP"
   );
 
@@ -165,23 +168,6 @@ export const AIResearchPanel: React.FC<AIResearchPanelProps> = ({ onLifecycleCha
     fetchAll();
   }, []);
 
-  const togglePair = (sym: string) => {
-    const symU = sym.toUpperCase();
-    setSelectedPairs((prev) => {
-      const exists = prev.some((p) => p.toUpperCase() === symU);
-      if (exists) {
-        return prev.length > 1 ? prev.filter((p) => p.toUpperCase() !== symU) : prev;
-      }
-      return [...prev, sym];
-    });
-  };
-
-  const toggleSetup = (setupId: string) => {
-    setSelectedSetups((prev) =>
-      prev.includes(setupId) ? (prev.length > 1 ? prev.filter((s) => s !== setupId) : prev) : [...prev, setupId]
-    );
-  };
-
   const handleSaveConfig = async () => {
     setSavingCfg(true);
     try {
@@ -191,41 +177,16 @@ export const AIResearchPanel: React.FC<AIResearchPanelProps> = ({ onLifecycleCha
         new_setup_budget_pct: newSetupBudgetPct,
         auto_test_proposals: autoTest,
         allow_cross_asset_setups: allowCrossAsset,
-        enabled_pairs: selectedPairs,
-        enabled_setups: selectedSetups,
       });
       if (res?.state) setStatusData(res.state);
       toast.success(
         "Auto-Research Config Saved",
-        `Budget: ${budget}/day (${newSetupBudgetPct}% New / ${100 - newSetupBudgetPct}% Tune) · ${selectedPairs.length} pairs.`
+        `Budget: ${budget}/day (${newSetupBudgetPct}% New / ${100 - newSetupBudgetPct}% Tune).`
       );
     } catch (e: any) {
       toast.error("Config Save Failed", e?.message || String(e));
     } finally {
       setSavingCfg(false);
-    }
-  };
-
-  const handleToggleRunning = async () => {
-    try {
-      if (statusData?.is_running) {
-        await api.aiResearch.stop();
-        toast.info("Auto-Research Stopped", "Autonomous research loop paused.");
-      } else {
-        await api.aiResearch.updateConfig({
-          daily_trial_budget: budget,
-          new_setup_budget_pct: newSetupBudgetPct,
-          auto_test_proposals: autoTest,
-          allow_cross_asset_setups: allowCrossAsset,
-          enabled_pairs: selectedPairs,
-          enabled_setups: selectedSetups,
-        });
-        await api.aiResearch.start();
-        toast.success("Auto-Research Started", "Autonomous research loop running on Phase 4 Factory.");
-      }
-      await fetchAll();
-    } catch (e: any) {
-      toast.error("Toggle Failed", e?.message || String(e));
     }
   };
 
@@ -576,7 +537,29 @@ export const AIResearchPanel: React.FC<AIResearchPanelProps> = ({ onLifecycleCha
 
   return (
     <div className="bg-[#121824] border border-slate-800 rounded-xl p-4 flex flex-col space-y-3">
-      {!rulesOnly && (<>
+      {!rulesOnly && (
+        <>
+          <StrategyOverview
+            status={statusData}
+            wallet={walletEntries}
+            loading={loading}
+            pairs={ALL_PAIRS}
+            setups={ALL_SETUPS}
+            onRefresh={async () => {
+              await fetchAll();
+              if (onLifecycleChanged) onLifecycleChanged();
+            }}
+          />
+          <button
+            onClick={() => setShowAdvanced(!showAdvanced)}
+            aria-expanded={showAdvanced}
+            className="self-start text-xs text-slate-500 hover:text-slate-300"
+          >
+            {showAdvanced ? "Hide advanced details" : "Show advanced details"}
+          </button>
+        </>
+      )}
+      {!rulesOnly && showAdvanced && (<>
       {/* Header & Controls */}
       <div className="border-b border-slate-800 pb-2.5 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
@@ -601,17 +584,6 @@ export const AIResearchPanel: React.FC<AIResearchPanelProps> = ({ onLifecycleCha
         </div>
 
         <div className="flex items-center gap-1.5">
-          <button
-            onClick={handleToggleRunning}
-            className={`px-2.5 py-1 rounded-lg text-[11px] font-bold flex items-center gap-1 transition ${
-              statusData?.is_running
-                ? "bg-rose-600 hover:bg-rose-500 text-white"
-                : "bg-emerald-600 hover:bg-emerald-500 text-white"
-            }`}
-          >
-            {statusData?.is_running ? <Square className="w-3 h-3" /> : <Play className="w-3 h-3" />}
-            <span>{statusData?.is_running ? "Stop Loop" : "Start Loop"}</span>
-          </button>
           <button
             onClick={() => handleStepOnce(autoTest, "AUTO")}
             disabled={stepping}
@@ -832,51 +804,10 @@ export const AIResearchPanel: React.FC<AIResearchPanelProps> = ({ onLifecycleCha
             disabled={savingCfg}
             className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-cyan-300 font-bold text-[10px] border border-slate-700"
           >
-            {savingCfg ? "Saving..." : "Save Scope"}
+            {savingCfg ? "Saving..." : "Save Limits"}
           </button>
         </div>
 
-        {/* Pairs Selector */}
-        <div className="flex flex-wrap items-center gap-1">
-          <span className="text-[10px] text-slate-500 font-mono mr-1">PAIRS:</span>
-          {ALL_PAIRS.map((sym) => {
-            const active = selectedPairs.some((p) => p.toUpperCase() === sym.toUpperCase());
-            return (
-              <button
-                key={sym}
-                onClick={() => togglePair(sym)}
-                className={`px-1.5 py-0.5 rounded font-mono text-[10px] border transition ${
-                  active
-                    ? "bg-cyan-950/70 border-cyan-600/60 text-cyan-200 font-bold"
-                    : "bg-slate-900 border-slate-800 text-slate-500 hover:text-slate-300"
-                }`}
-              >
-                {sym}
-              </button>
-            );
-          })}
-        </div>
-
-        {/* Setups Selector */}
-        <div className="flex flex-wrap items-center gap-1">
-          <span className="text-[10px] text-slate-500 font-mono mr-1">SETUPS:</span>
-          {ALL_SETUPS.map((s) => {
-            const active = selectedSetups.includes(s.id);
-            return (
-              <button
-                key={s.id}
-                onClick={() => toggleSetup(s.id)}
-                className={`px-1.5 py-0.5 rounded font-mono text-[10px] border transition ${
-                  active
-                    ? "bg-indigo-950/70 border-indigo-500/60 text-indigo-200 font-bold"
-                    : "bg-slate-900 border-slate-800 text-slate-500 hover:text-slate-300"
-                }`}
-              >
-                {s.label}
-              </button>
-            );
-          })}
-        </div>
       </div>
 
       {/* Sub-navigation: Heatmap | Review Queue | AI Notebook | Operator Rules */}
@@ -917,123 +848,10 @@ export const AIResearchPanel: React.FC<AIResearchPanelProps> = ({ onLifecycleCha
           <BookOpen className="w-3 h-3" />
           <span>Notebook ({proposals.length})</span>
         </button>
-        <button
-          onClick={() => setViewMode("WALLET")}
-          className={`flex-1 py-1 px-2 rounded flex items-center justify-center gap-1 ${
-            viewMode === "WALLET" ? "bg-emerald-600 text-slate-950" : "text-slate-400 hover:text-white"
-          }`}
-        >
-          <ShieldCheck className="w-3 h-3" />
-          <span>Wallet ({walletEntries.length})</span>
-        </button>
       </div>
       </>)}
 
-      {/* VIEW: STRATEGY WALLET (DEMO auto-enabled at min lot; LIVE strictly manual) */}
-      {viewMode === "WALLET" && (
-        <div className="space-y-2 max-h-[380px] overflow-y-auto pr-1">
-          <div className="flex items-center justify-between text-[10px] font-mono text-slate-400 bg-slate-950/70 border border-slate-800 rounded px-2.5 py-1.5">
-            <span>
-              PASS strategies auto-enable on <b className="text-emerald-300">DEMO (min lot)</b>. Auto-retire after 20 DEMO trades if Exp &lt; 0. <b className="text-amber-300">LIVE stays manual.</b>
-            </span>
-            <button
-              onClick={async () => {
-                try {
-                  const res = await api.aiResearch.evaluateWallet();
-                  toast.info("Wallet Evaluated", `Checked ${res.checked}, auto-retired ${res.retired_count}.`);
-                  await fetchAll();
-                } catch (e: any) {
-                  toast.error("Wallet Eval Failed", e?.message || String(e));
-                }
-              }}
-              className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-cyan-300 font-bold"
-            >
-              Check 20-Trade Retire
-            </button>
-          </div>
-          {walletEntries.length === 0 ? (
-            <div className="text-center text-slate-500 text-xs py-6">
-              Strategy Wallet is empty. Passing Auto-Research trials appear here automatically on DEMO (min lot).
-            </div>
-          ) : (
-            <div className="overflow-x-auto bg-slate-950/75 border border-slate-800 rounded-lg">
-              <table className="w-full text-left font-mono text-[10px]">
-                <thead>
-                  <tr className="text-slate-500 border-b border-slate-800">
-                    <th className="py-1.5 px-2">Strategy</th>
-                    <th className="py-1.5 px-2">Pair / TF</th>
-                    <th className="py-1.5 px-2">BT PF / Exp / DD</th>
-                    <th className="py-1.5 px-2">DEMO Trades / Exp</th>
-                    <th className="py-1.5 px-2">Status</th>
-                    <th className="py-1.5 px-2 text-right">Controls</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-800/60">
-                  {walletEntries.map((w: any) => (
-                    <tr key={w.id}>
-                      <td className="py-1.5 px-2 font-bold text-slate-100">
-                        {w.name}
-                        <div className="text-[8px] text-slate-500">{w.dsl_hash?.slice(0, 10)} · min-lot</div>
-                      </td>
-                      <td className="py-1.5 px-2 text-cyan-300">
-                        {w.symbol} {w.timeframe}
-                      </td>
-                      <td className="py-1.5 px-2">
-                        PF {Number(w.backtest_pf || 0).toFixed(2)} · {Number(w.backtest_expectancy_r || 0) >= 0 ? "+" : ""}
-                        {Number(w.backtest_expectancy_r || 0).toFixed(2)}R · DD {Number(w.backtest_max_dd_pct || 0).toFixed(1)}% ({w.backtest_trades}t)
-                      </td>
-                      <td className="py-1.5 px-2">
-                        {w.demo_trades}t · {Number(w.demo_expectancy_r || 0) >= 0 ? "+" : ""}
-                        {Number(w.demo_expectancy_r || 0).toFixed(3)}R
-                      </td>
-                      <td className="py-1.5 px-2">
-                        <span
-                          className={`px-1.5 py-0.5 rounded text-[9px] font-bold ${
-                            w.status === "DEMO_ACTIVE"
-                              ? "bg-emerald-950/80 text-emerald-300 border border-emerald-700/60"
-                              : w.status === "RETIRED"
-                              ? "bg-rose-950/80 text-rose-300 border border-rose-700/60"
-                              : "bg-slate-800 text-slate-300"
-                          }`}
-                        >
-                          {w.status}
-                        </span>
-                        <span className="ml-1 text-[8px] text-amber-300">LIVE:MANUAL</span>
-                        {w.retire_reason && <div className="text-[8px] text-rose-300 truncate max-w-[160px]">{w.retire_reason}</div>}
-                      </td>
-                      <td className="py-1.5 px-2 text-right space-x-1">
-                        {w.status !== "RETIRED" && (
-                          <>
-                            <button
-                              onClick={async () => {
-                                await api.aiResearch.toggleWallet(w.id);
-                                await fetchAll();
-                              }}
-                              className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-cyan-200 text-[9px]"
-                            >
-                              {w.demo_enabled ? "Pause DEMO" : "Enable DEMO"}
-                            </button>
-                            <button
-                              onClick={async () => {
-                                await api.aiResearch.retireWallet(w.id);
-                                await fetchAll();
-                              }}
-                              className="px-1.5 py-0.5 rounded bg-rose-950/70 hover:bg-rose-900 border border-rose-700/60 text-rose-200 text-[9px]"
-                            >
-                              Retire
-                            </button>
-                          </>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </div>
-      )}
-
+      {(rulesOnly || showAdvanced) && (<>
       {/* VIEW 1B: AI-Invented Setup Families (Building-Block DSL, Keep / Ban -> DONT Rule) */}
       {viewMode === "SETUPS" && (
         <div className="space-y-2 max-h-[380px] overflow-y-auto pr-1">
@@ -1821,6 +1639,7 @@ export const AIResearchPanel: React.FC<AIResearchPanelProps> = ({ onLifecycleCha
           </div>
         </div>
       )}
+      </>)}
     </div>
   );
 };
