@@ -944,7 +944,11 @@ class PromotionManager:
         from backend.app.db.models import StrategyWallet
         _wallet_row = (
             db.query(StrategyWallet)
-            .filter(StrategyWallet.combination_id == combination_id, StrategyWallet.status == "PROBATION")
+            .filter(
+                StrategyWallet.combination_id == combination_id,
+                # An unproven strategy keeps its trial limits even if its card was relabelled by a pause/start click
+                StrategyWallet.status.in_(("PROBATION", "DEMO_ACTIVE") if status == "PROBATION" else ("PROBATION",)),
+            )
             .first()
         )
         if _wallet_row is not None:

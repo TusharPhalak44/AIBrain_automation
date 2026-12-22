@@ -420,6 +420,11 @@ def activate_passed_wallet_strategies(db: Session) -> List[int]:
         .filter(StrategyWallet.status == "DEMO_ACTIVE", StrategyWallet.demo_enabled.is_(True))
         .all()
     )
+    for r in rows:
+        # An older pause/start click relabelled unproven strategies as proven
+        if r.combination_id and _latest_status(db, int(r.combination_id)) == "PROBATION":
+            r.status = "PROBATION"
+            db.commit()
     return [int(r.id) for r in rows if start_wallet_strategy_on_demo(db, r, actor=AUTO_DEMO_ACTOR)]
 
 
@@ -468,7 +473,9 @@ def account_fit(db: Session, row: StrategyWallet, *, equity: float) -> Dict[str,
     risk_pct = float((pair.risk_pct_swing if swing else pair.risk_pct_scalp) or 0.5) if pair else 0.5
     stage_mult = 0.25 if row.status == "PROBATION" else 1.0
     need = estimate_min_lot_risk_usd(row)
-    allowed = round(equity * risk_pct / 100.0 * stage_mult * 1.5, 2) if equity > 0 else None
+    st = db.query(AppSettings).filter_by(id=1).first()
+    cap = float(getattr(st, "max_dollar_risk_per_trade", 50.0) or 50.0) if st else 50.0
+    allowed = round(min(equity * risk_pct / 100.0, cap) * stage_mult * 1.5, 2) if equity > 0 else None
     return {
         "min_lot_risk_usd": need,
         "allowed_risk_usd": allowed,

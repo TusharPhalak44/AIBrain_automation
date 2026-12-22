@@ -34,7 +34,7 @@ from backend.app.strategy_factory.setup_dsl import (
 
 
 def _spec(**trigger):
-    raw = br.build_template("GOLD#", "H1", "ema_pullback_v1")
+    raw = br.build_template("GOLD#", "H1", "TREND")
     raw["entry_trigger"].update(trigger)
     res = normalize_dsl_setup(raw)
     assert res.ok, res.error
@@ -75,7 +75,7 @@ def test_retest_signals_once_on_first_hold(sell):
 
 def test_templates_are_valid_causal_and_unique():
     hashes = set()
-    for base in br.BASE_SETUP_CONFLUENCE:
+    for base in br.CONFIRMATION_STYLES:
         for v in range(br.template_count(base)):
             res = normalize_dsl_setup(br.build_template("GOLD#", "H1", base, v))
             assert res.ok, res.error
@@ -83,11 +83,11 @@ def test_templates_are_valid_causal_and_unique():
             hashes.add(res.logic_hash)
         ok, msg = verify_dsl_no_lookahead(res.spec)
         assert ok, msg
-    assert len(hashes) == sum(br.template_count(b) for b in br.BASE_SETUP_CONFLUENCE)
+    assert len(hashes) == sum(br.template_count(b) for b in br.CONFIRMATION_STYLES)
 
 
 def test_ladder_fields_do_not_change_existing_hashes():
-    raw = br.build_template("GOLD#", "H1", "ema_pullback_v1")
+    raw = br.build_template("GOLD#", "H1", "TREND")
     raw["tp_profile"] = {"tp_mode": "FIXED_R", "tp1_r": 1.5, "tp2_r": 2.8, "partial_pct_at_tp1": 50}
     raw["entry_trigger"] = {"kind": "RANGE_BREAKOUT", "lookback": 20}
     from backend.app.strategy_factory.setup_dsl import _canonical_tp_dict
@@ -280,7 +280,7 @@ def test_same_idea_is_tested_on_each_market_once(db_session):
     gen = StrategyGenerator(use_llm=False)
 
     def make(sym, tf):
-        raw = br.build_template(sym, tf, "session_breakout_v1", 3)
+        raw = br.build_template(sym, tf, "TREND", 3)
         return gen.generate_new_setup_proposal(
             db_session, target_symbol=sym, target_tf=tf, pairs=[sym], setups=[], selection_reason="t", override_dsl_raw=raw
         )[0]
@@ -297,7 +297,7 @@ def test_template_fallback_walks_through_unused_variants(db_session):
     out = [
         gen.generate_new_setup_proposal(
             db_session, target_symbol="OILCASH#", target_tf="H1", pairs=["OILCASH#"], setups=[], selection_reason="t",
-            base_setup="ema_pullback_v1",
+            retest_style="TREND",
         )[0]
         for _ in range(3)
     ]
@@ -385,3 +385,15 @@ def test_account_fit_uses_the_smallest_order(monkeypatch):
     monkeypatch.setattr(ParquetBarStore, "load_bars", lambda self, *a, **k: bars)
     row = SimpleNamespace(id=1, symbol="GOLD#", timeframe="H1", spec_json='{"sl_rule":{"atr_mult":1.5}}')
     assert sw.estimate_min_lot_risk_usd(row) == pytest.approx(30.0, abs=0.5)  # 0.01 lot x $30 stop
+
+
+def test_unproven_strategy_keeps_its_trial_label_after_restart(db_session):
+    from backend.app.strategy_factory.strategy_wallet import activate_passed_wallet_strategies
+
+    _settings(db_session, "DEMO", True)
+    row = _passed_row(db_session, "relabel")
+    db_session.add(CombinationLifecycle(combination_id=row.combination_id, status="PROBATION"))
+    db_session.commit()
+    assert row.id not in activate_passed_wallet_strategies(db_session)
+    db_session.refresh(row)
+    assert row.status == "PROBATION" and _status(db_session, row) == "PROBATION"

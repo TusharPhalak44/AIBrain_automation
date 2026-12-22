@@ -4,9 +4,9 @@
 
 - **Entry:** a candle closes beyond the highest high (or lowest low) of the last N candles. The first pullback to that
   level within `retest_bars`, closing back in the breakout direction, is the entry. A second touch is ignored.
-- **Indicators:** the enabled base setups take turns supplying 1 to 3 confirming filters. Liquidity Sweep gives candle
-  strength with ADX or volume, Session Breakout gives London/NY hours, EMA Pullback gives the higher-timeframe trend with
-  RSI, and Volatility Squeeze gives a low or middle volatility band.
+- **Indicators:** each strategy stands alone and is never mixed with the four base setups (owner decision, 22 Dec 2026).
+  Its own confirmation is one of four styles that take turns: price only, trend (EMA, ADX), momentum (candle body, RSI) or
+  volume (volume spike, ADX).
 - **Targets (`SWING_LADDER`):** the next 3 to 5 swing levels beyond the entry. An equal part closes at each one. After
   target 1 the stop moves to break-even plus costs, then follows one target behind. At the minimum lot nothing can be
   split, so only the stop moves.
@@ -18,7 +18,7 @@
 3. Walk-forward test on unseen periods, with statistical corrections for the number of ideas tried.
 4. Drawdown, monthly concentration, parameter stability and cost stress checks, then one run on the sealed holdout.
 5. PASS: `BACKTEST_PASSED` moves to `DEMO` automatically (`auto_demo_enabled`, DEMO account only).
-   Positive but unproven: `PROBATION` at 0.25x risk, minimum lot, one open trade.
+   Positive but unproven: `PROBATION` at 0.25x risk, minimum lot, one open trade (the $ cap per trade is scaled too).
 6. Retired after 20 closed DEMO trades with a negative average.
 
 ## Settings

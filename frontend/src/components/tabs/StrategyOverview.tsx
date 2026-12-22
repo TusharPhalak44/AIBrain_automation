@@ -8,7 +8,7 @@ const TIMEFRAMES = ["M15", "M30", "H1", "H4"];
 const STAGES: { title: string; text: string }[] = [
   {
     title: "1. Create",
-    text: "The AI picks one of your markets and one of your setups, then writes a breakout-retest strategy with 1 to 3 confirming indicators. It waits for a close beyond a recent high or low, then enters on the first pullback that holds that level.",
+    text: "The AI picks one of your markets and writes one complete strategy with its own entry, stop, targets and exit. Strategies are never mixed with each other. A breakout-retest strategy waits for a close beyond a recent high or low, then enters on the first pullback that holds that level.",
   },
   {
     title: "2. First backtest",
@@ -70,7 +70,7 @@ const InfoDialog: React.FC<{ onClose: () => void }> = ({ onClose }) => {
             at the smallest lot size cannot be split, so only its stop moves.
           </p>
           <p>
-            <b className="text-slate-100">What you do.</b> Choose markets, timeframes and setups, press Save, then Start. Everything after
+            <b className="text-slate-100">What you do.</b> Choose markets and timeframes, press Save, then Start. Everything after
             that is automatic. You can pause or retire any strategy.
           </p>
           <p>
@@ -397,7 +397,7 @@ export const StrategyOverview: React.FC<Props> = ({ status, wallet, loading, pai
               selected={form.tfs}
               onToggle={(id) => setForm({ ...form, tfs: flip(form.tfs, id) })}
             />
-            <Chips label="Setups to combine" items={setups} selected={form.setups} onToggle={(id) => setForm({ ...form, setups: flip(form.setups, id) })} />
+            {!form.retest && <Chips label="Setups (each one is tested on its own)" items={setups} selected={form.setups} onToggle={(id) => setForm({ ...form, setups: flip(form.setups, id) })} />}
             <label className="flex items-start gap-2 text-xs text-slate-300 cursor-pointer">
               <input type="checkbox" className="mt-0.5" checked={form.retest} onChange={(e) => setForm({ ...form, retest: e.target.checked })} />
               <span>Only create breakout-retest strategies with swing-by-swing targets</span>

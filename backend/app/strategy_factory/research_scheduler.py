@@ -1491,17 +1491,16 @@ class AIResearchScheduler:
             if fid not in setups:
                 setups.append(fid)
 
-        # Breakout-retest focus: every automatic cycle invents a retest strategy on one of the base setups
+        # Breakout-retest focus: every automatic cycle invents one standalone retest strategy
         focus = breakout_retest.normalize_focus(getattr(cfg, "research_focus", None))
-        base_setup: Optional[str] = None
+        retest_style: Optional[str] = None
         if (
             focus == breakout_retest.FOCUS_BREAKOUT_RETEST
             and override_raw_spec is None
             and override_dsl_raw is None
         ):
             cycle_mode = "NEW_SETUP"
-            base_setup = breakout_retest.pick_base_setup(
-                setups,
+            retest_style = breakout_retest.pick_style(
                 db.query(func.count(AIStrategyProposal.id)).filter(AIStrategyProposal.created_by == "LLM_NEW_SETUP").scalar() or 0,
             )
 
@@ -1683,9 +1682,9 @@ class AIResearchScheduler:
                     target_symbol = str(override_dsl_raw.get("symbol") or target_symbol).upper()
                     target_tf = str(override_dsl_raw.get("signal_tf") or target_tf).upper()
                 new_reason = f"[NEW_SETUP {getattr(cfg, 'new_setup_budget_pct', 30)}% budget] {selection_reason}"
-                if base_setup:
+                if retest_style:
                     new_reason = (
-                        f"[BREAKOUT_RETEST + {breakout_retest.BASE_SETUP_CONFLUENCE[base_setup]['label']}] {selection_reason}"
+                        f"[BREAKOUT_RETEST · {breakout_retest.CONFIRMATION_STYLES[retest_style]['label']}] {selection_reason}"
                     )
                 proposal, invented_setup_obj = self.generator.generate_new_setup_proposal(
                     db,
@@ -1696,7 +1695,7 @@ class AIResearchScheduler:
                     selection_reason=new_reason,
                     override_dsl_raw=override_dsl_raw,
                     sample_df=ready_sample_df,
-                    base_setup=base_setup,
+                    retest_style=retest_style,
                 )
                 target_setup = proposal.setup_type
             else:

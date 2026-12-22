@@ -1800,7 +1800,7 @@ class StrategyGenerator:
         existing_setups: List[AIInventedSetup],
         dont_rules: Optional[List[OperatorRule]] = None,
         pair_summary: str = "",
-        base_setup: Optional[str] = None,
+        retest_style: Optional[str] = None,
     ) -> str:
         existing_names = [f"{s.name[:24]}({s.status})" for s in existing_setups[:8]]
         dont_block = format_dont_rules_hard_constraints(
@@ -1828,8 +1828,8 @@ class StrategyGenerator:
         head = (
             "Quant researcher: invent ONE causal Building-Block DSL setup. STRICT RAW JSON ONLY (no code/fences).\n"
             f"TARGET: symbol={target_symbol} signal_tf={target_tf}; mode=SCALP|SWING; "
-            f"{'prefer few, clean trades' if base_setup else 'aim for high trade frequency'}.\n"
-            f"{breakout_retest.prompt_block(base_setup) if base_setup else ''}"
+            f"{'prefer few, clean trades' if retest_style else 'aim for high trade frequency'}.\n"
+            f"{breakout_retest.prompt_block(retest_style) if retest_style else ''}"
             f"{_rr_line}"
             f"{_allowed_keys_line}"
             f"HARD_DONT_RULES:\n{dont_block}\n"
@@ -1848,8 +1848,8 @@ class StrategyGenerator:
             '"rationale":"brief edge hypothesis"}'
         )
         limit = MAX_NEW_SETUP_PROMPT_CHARS
-        if base_setup:
-            example = breakout_retest.build_template(target_symbol, target_tf, base_setup)
+        if retest_style:
+            example = breakout_retest.build_template(target_symbol, target_tf, retest_style)
             schema = (
                 f"{catalog_txt}\nUse only the parameter names listed above, exactly as spelled. "
                 "Vary the numbers and filters; do not copy the example.\nOUTPUT_JSON:\n"
@@ -1942,13 +1942,13 @@ class StrategyGenerator:
         selection_reason: str,
         override_dsl_raw: Optional[Dict[str, Any]] = None,
         sample_df: Optional[pd.DataFrame] = None,
-        base_setup: Optional[str] = None,
+        retest_style: Optional[str] = None,
     ) -> Tuple[AIStrategyProposal, Optional[AIInventedSetup]]:
         """Invent a NEW Building-Block DSL setup family, validate schema+AST+no-lookahead, dedup by logic hash.
 
         Tagged strictly with `source = 'LLM_NEW_SETUP'` (`created_by = 'LLM_NEW_SETUP'`).
-        `base_setup` switches on the breakout-retest focus: retest entry, swing-by-swing targets, and
-        confirming indicators taken from that base setup.
+        `retest_style` switches on the breakout-retest focus: retest entry, swing-by-swing targets, and
+        the confirmation style that is part of its own logic.
         """
         context = build_research_context(db, pairs=pairs, setups=setups)
         existing_rows = db.query(AIInventedSetup).order_by(desc(AIInventedSetup.id)).all()
@@ -1969,26 +1969,26 @@ class StrategyGenerator:
                 existing_setups=existing_rows,
                 dont_rules=dont_rules,
                 pair_summary=pair_summary,
-                base_setup=base_setup,
+                retest_style=retest_style,
             )
             self._last_llm_model_used = None
             llm_out = self._call_llm(db, prompt, symbol=target_symbol, call_purpose="AI_NEW_SETUP_INVENTION")
             if llm_out is not None:
                 raw_dsl = llm_out
-                if base_setup and isinstance(llm_out, dict):
+                if retest_style and isinstance(llm_out, dict):
                     raw_dsl = breakout_retest.enforce_focus(llm_out, symbol=target_symbol, timeframe=target_tf)
                 llm_model_label = (
                     self._last_llm_model_used
                     or (settings.LLM_REASONING_MODEL or "gemini-3.6-flash").strip().removeprefix("models/")
                 )
-            elif base_setup:
-                raw_dsl = breakout_retest.build_template(target_symbol, target_tf, base_setup)
+            elif retest_style:
+                raw_dsl = breakout_retest.build_template(target_symbol, target_tf, retest_style)
                 used = {
                     (str(r.name), str(r.symbol_scope).upper(), str(json.loads(r.dsl_json or "{}").get("signal_tf")).upper())
                     for r in existing_rows
                 }
-                for variant in range(breakout_retest.template_count(base_setup)):
-                    cand = breakout_retest.build_template(target_symbol, target_tf, base_setup, variant)
+                for variant in range(breakout_retest.template_count(retest_style)):
+                    cand = breakout_retest.build_template(target_symbol, target_tf, retest_style, variant)
                     ok_c, spec_c, _, _ = validate_dsl_setup_and_ast(cand)
                     if ok_c and spec_c is not None and (spec_c.name.strip(), target_symbol.upper(), target_tf.upper()) not in used:
                         raw_dsl = cand
@@ -2146,7 +2146,7 @@ class StrategyGenerator:
                     "invented_setup_id": inv_setup.id,
                     "family_id": family_id,
                     "logic_hash": logic_hash,
-                    "base_setup": base_setup,
+                    "retest_style": retest_style,
                     "dsl_normalization_warnings": list(norm.warnings),
                 }
             ),

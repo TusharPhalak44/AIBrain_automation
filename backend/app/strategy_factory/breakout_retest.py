@@ -1,8 +1,8 @@
-"""Breakout-retest research focus: how the four base setups combine with the retest entry.
+"""Breakout-retest research focus: one standalone strategy type with its own entry, stop, targets and exit.
 
-Every strategy under this focus enters on the first retest of a broken level (`BREAKOUT_RETEST`) and
-scales out at each successive swing level (`SWING_LADDER`). The enabled base setups take turns supplying
-the confirming indicators. Pure module (no database, broker or LLM access).
+Every strategy enters on the first retest of a broken level (`BREAKOUT_RETEST`), scales out at each successive
+swing level (`SWING_LADDER`) and is never mixed with the other setups. The confirmation styles below are part of
+its own logic. Pure module (no database, broker or LLM access).
 """
 
 from __future__ import annotations
@@ -13,49 +13,39 @@ FOCUS_ALL = "ALL"
 FOCUS_BREAKOUT_RETEST = "BREAKOUT_RETEST"
 RESEARCH_FOCUSES = (FOCUS_ALL, FOCUS_BREAKOUT_RETEST)
 
-# base setup id -> label, LLM hint, and the indicator filters used by the built-in templates
-BASE_SETUP_CONFLUENCE: Dict[str, Dict[str, Any]] = {
-    "liquidity_sweep_fvg_v1": {
-        "label": "Liquidity Sweep + FVG",
-        "hint": "displacement candle: BODY_STRENGTH with ADX_MIN or VOLUME_SPIKE",
-        "filters": [
-            [{"kind": "BODY_STRENGTH", "min_body_ratio": 0.45}, {"kind": "ADX_MIN", "period": 14, "min_adx": 18}],
-            [{"kind": "BODY_STRENGTH", "min_body_ratio": 0.35}, {"kind": "VOLUME_SPIKE", "lookback": 20, "min_mult": 1.1}],
-        ],
-        "session_window": "ALL",
+# confirmation style -> label, LLM hint, and the indicator filters used by the built-in templates
+CONFIRMATION_STYLES: Dict[str, Dict[str, Any]] = {
+    "PRICE": {
+        "label": "Price Only",
+        "hint": "no indicator filters at all (filters=[]); the broken level and its retest are the whole signal",
+        "filters": [[]],
     },
-    "session_breakout_v1": {
-        "label": "Session Breakout",
-        "hint": "active session only: SESSION_FILTER or session_window, with VOLUME_SPIKE or ADX_MIN",
+    "TREND": {
+        "label": "Trend",
+        "hint": "1-2 filters: HTF_EMA_TREND and/or ADX_MIN, so it only trades with an established trend",
         "filters": [
-            [{"kind": "SESSION_FILTER", "allowed_sessions": ["LONDON", "NY"]}, {"kind": "ADX_MIN", "period": 14, "min_adx": 16}],
-            [{"kind": "SESSION_FILTER", "allowed_sessions": ["LONDON", "NY"]}, {"kind": "HTF_EMA_TREND", "ema_period": 50}],
-        ],
-        "session_window": "ALL",
-    },
-    "ema_pullback_v1": {
-        "label": "EMA Pullback",
-        "hint": "trend side only: HTF_EMA_TREND with RSI_RANGE",
-        "filters": [
-            [
-                {"kind": "HTF_EMA_TREND", "ema_period": 50},
-                {"kind": "RSI_RANGE", "period": 14, "buy_min_rsi": 45, "buy_max_rsi": 75, "sell_min_rsi": 25, "sell_max_rsi": 55},
-            ],
+            [{"kind": "HTF_EMA_TREND", "ema_period": 50}],
             [{"kind": "HTF_EMA_TREND", "ema_period": 100}, {"kind": "ADX_MIN", "period": 14, "min_adx": 20}],
         ],
-        "session_window": "ALL",
     },
-    "crypto_volatility_squeeze_v1": {
-        "label": "Volatility Squeeze",
-        "hint": "break out of quiet conditions: ATR_REGIME with a low or middle percentile band, plus BODY_STRENGTH",
+    "MOMENTUM": {
+        "label": "Momentum",
+        "hint": "1-2 filters: BODY_STRENGTH and/or RSI_RANGE, so the retest candle must push away from the level",
         "filters": [
-            [{"kind": "ATR_REGIME", "period": 14, "min_atr_pct": 5, "max_atr_pct": 60}],
+            [{"kind": "BODY_STRENGTH", "min_body_ratio": 0.45}],
             [
-                {"kind": "ATR_REGIME", "period": 14, "min_atr_pct": 10, "max_atr_pct": 75},
-                {"kind": "BODY_STRENGTH", "min_body_ratio": 0.4},
+                {"kind": "BODY_STRENGTH", "min_body_ratio": 0.35},
+                {"kind": "RSI_RANGE", "period": 14, "buy_min_rsi": 50, "buy_max_rsi": 75, "sell_min_rsi": 25, "sell_max_rsi": 50},
             ],
         ],
-        "session_window": "ALL",
+    },
+    "VOLUME": {
+        "label": "Volume",
+        "hint": "1-2 filters: VOLUME_SPIKE, optionally with ADX_MIN, so the retest needs participation",
+        "filters": [
+            [{"kind": "VOLUME_SPIKE", "lookback": 20, "min_mult": 1.1}],
+            [{"kind": "VOLUME_SPIKE", "lookback": 20, "min_mult": 1.0}, {"kind": "ADX_MIN", "period": 14, "min_adx": 18}],
+        ],
     },
 }
 
@@ -68,20 +58,19 @@ _SHAPES: List[Dict[str, Any]] = [
 _HTF = ("H4", "NONE")
 
 
-def pick_base_setup(enabled_setups: List[str], attempt_index: int) -> str:
-    """Rotate through the enabled base setups that have a confluence recipe."""
-    usable = [s for s in enabled_setups if s in BASE_SETUP_CONFLUENCE] or list(BASE_SETUP_CONFLUENCE)
-    return usable[int(attempt_index) % len(usable)]
+def pick_style(attempt_index: int) -> str:
+    """Rotate through the confirmation styles so each gets the same number of attempts."""
+    return list(CONFIRMATION_STYLES)[int(attempt_index) % len(CONFIRMATION_STYLES)]
 
 
-def template_count(base_setup: str) -> int:
-    return len(_SHAPES) * len(BASE_SETUP_CONFLUENCE[base_setup]["filters"]) * len(_HTF)
+def template_count(style: str) -> int:
+    return len(_SHAPES) * len(CONFIRMATION_STYLES[style]["filters"]) * len(_HTF)
 
 
-def build_template(symbol: str, timeframe: str, base_setup: str, variant: int = 0) -> Dict[str, Any]:
+def build_template(symbol: str, timeframe: str, style: str, variant: int = 0) -> Dict[str, Any]:
     """Deterministic breakout-retest DSL used when no LLM is available."""
-    recipe = BASE_SETUP_CONFLUENCE[base_setup]
-    v = int(variant) % template_count(base_setup)
+    recipe = CONFIRMATION_STYLES[style]
+    v = int(variant) % template_count(style)
     shape = _SHAPES[v % len(_SHAPES)]
     v //= len(_SHAPES)
     filters = recipe["filters"][v % len(recipe["filters"])]
@@ -97,11 +86,11 @@ def build_template(symbol: str, timeframe: str, base_setup: str, variant: int = 
     if shape["trail"] == "ATR_CHANDELIER":
         exit_profile["chandelier_atr_mult"] = 3.0
     return {
-        "name": f"{symbol.rstrip('#')} Retest + {recipe['label']} {int(variant) % template_count(base_setup) + 1}",
+        "name": f"{symbol.rstrip('#')} Breakout Retest {recipe['label']} {int(variant) % template_count(style) + 1}",
         "symbol": symbol.upper(),
         "signal_tf": tf,
         "htf_filter": htf,
-        "session_window": recipe["session_window"],
+        "session_window": "ALL",
         "entry_type": "MARKET",
         "mode": "SCALP" if tf in ("M5", "M15", "M30") else "SWING",
         "entry_trigger": {
@@ -120,15 +109,16 @@ def build_template(symbol: str, timeframe: str, base_setup: str, variant: int = 
             "ladder_min_gap_r": 0.7,
         },
         "exit_profile": exit_profile,
-        "rationale": f"Breakout level holds as support/resistance on its first retest, confirmed by {recipe['label']} conditions.",
+        "rationale": f"Breakout level holds as support/resistance on its first retest ({recipe['label']} confirmation).",
     }
 
 
-def prompt_block(base_setup: str) -> str:
-    recipe = BASE_SETUP_CONFLUENCE[base_setup]
+def prompt_block(style: str) -> str:
+    recipe = CONFIRMATION_STYLES[style]
     return (
         "FOCUS (mandatory): entry_trigger.kind=BREAKOUT_RETEST and tp_profile.tp_mode=SWING_LADDER, entry_type=MARKET.\n"
-        f"Confirm with 1-3 filters built on {recipe['label']}: {recipe['hint']}.\n"
+        "STANDALONE strategy: do not mix in any other setup, session play, sweep, pullback or squeeze idea.\n"
+        f"Confirmation style {recipe['label']}: {recipe['hint']}.\n"
     )
 
 
