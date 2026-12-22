@@ -1282,6 +1282,9 @@ class AIResearchScheduler:
 
     def __init__(self, generator: Optional[StrategyGenerator] = None) -> None:
         self.generator = generator or strategy_generator
+        # The live server sets this: cycles then run in a child process (see cycle_process.py)
+        self.use_subprocess = False
+        self._cycle_process = None
         self._task: Optional[asyncio.Task] = None
         self._stop_event: Optional[asyncio.Event] = None
         self._lock = asyncio.Lock()
@@ -1303,6 +1306,9 @@ class AIResearchScheduler:
             except (asyncio.CancelledError, Exception):
                 pass
             self._task = None
+        if self._cycle_process is not None:
+            self._cycle_process.shutdown(terminate=True)
+            self._cycle_process = None
 
     async def _loop(self) -> None:
         while self._stop_event is not None and not self._stop_event.is_set():
@@ -1349,6 +1355,17 @@ class AIResearchScheduler:
         force_execute: Optional[bool] = None,
     ) -> Dict[str, Any]:
         async with self._lock:
+            if self.use_subprocess and vault_override is None and factory_config is None and self.generator is strategy_generator:
+                if self._cycle_process is None:
+                    from backend.app.strategy_factory.cycle_process import ResearchCycleProcess
+
+                    self._cycle_process = ResearchCycleProcess()
+                return await self._cycle_process.run(
+                    override_raw_spec=override_raw_spec,
+                    override_dsl_raw=override_dsl_raw,
+                    cycle_mode=cycle_mode,
+                    force_execute=force_execute,
+                )
             return await asyncio.to_thread(
                 self.run_single_cycle,
                 db,

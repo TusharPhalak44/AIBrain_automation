@@ -112,6 +112,7 @@ def create_app(enable_lifespan_tasks: bool = True) -> FastAPI:
             m1_trigger_watcher.start()
             await scheduler.start()
             await nightly_learning_scheduler.start()
+            ai_research_scheduler.use_subprocess = True  # keep research CPU out of the live event loop
             await ai_research_scheduler.start()
 
             # Startup MT5 unified reconciliation (SUBMITTING write-ahead recovery + open/closed deals via mt5_actor)
