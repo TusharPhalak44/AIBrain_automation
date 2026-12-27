@@ -603,7 +603,7 @@ async def test_broker_link_report_is_stored(db_session, monkeypatch):
     assert db_session.query(SystemHealthEvent).filter_by(component="BROKER_LINK").count() >= 2
 
 
-def test_pair_scan_state_names_the_reason():
+def test_pair_scan_state_names_the_reason(monkeypatch):
     from backend.app.api.routes.ai_brain import pair_scan_state
 
     def state(sym, on=True, scalp=True, swing=True):
@@ -612,4 +612,8 @@ def test_pair_scan_state_names_the_reason():
     assert state("GOLD#") == {"can_scan": True, "scan_note": None}
     assert not state("GOLD#", on=False)["can_scan"]
     assert "both" in state("ETHUSD#", scalp=False, swing=False)["scan_note"]
+    assert state("BRENTCash#")["can_scan"]
+    from backend.app.core.instruments import SESSION_COMPATIBILITY_MATRIX
+
+    monkeypatch.setitem(SESSION_COMPATIBILITY_MATRIX, "BRENTCash#", {"allowed_windows_utc": [], "disabled": True})
     assert "rule" in state("BRENTCash#")["scan_note"]

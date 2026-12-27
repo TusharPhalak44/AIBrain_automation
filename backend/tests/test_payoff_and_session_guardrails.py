@@ -137,10 +137,14 @@ def test_session_compatibility_matrix_blocks_toxic_windows():
     assert oil_late["allowed"] is False
     assert "POST-PIT CLOSE" in oil_late["status_label"]
 
-    # BRENTCash# disabled by default
+    # BRENTCash# trades the same hours as OILCash#
     brent = check_session_compatibility("BRENTCash#", mode="SCALP", ref_time_utc=ldn_dt)
-    assert brent["allowed"] is False
-    assert SESSION_COMPATIBILITY_MATRIX["BRENTCash#"]["disabled"] is True
+    assert brent["allowed"] is True
+    assert check_session_compatibility("BRENTCash#", mode="SCALP", ref_time_utc=oil_late_dt)["allowed"] is False
+    assert (
+        SESSION_COMPATIBILITY_MATRIX["BRENTCash#"]["allowed_windows_utc"]
+        == SESSION_COMPATIBILITY_MATRIX["OILCash#"]["allowed_windows_utc"]
+    )
 
     # Friday Weekend Gap Guard after 18:30 UTC for non-crypto SWING
     fri_late_dt = datetime(2026, 11, 27, 18, 45, tzinfo=timezone.utc)  # Friday 18:45 UTC

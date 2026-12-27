@@ -142,6 +142,9 @@ async def test_disabled_pair_is_not_scanned_even_by_hand(db_session, monkeypatch
     monkeypatch.setattr(sched_mod.market_packet_compiler, "compile_market_packet", boom)
     monkeypatch.setattr(sched_mod.market_packet_compiler, "fetch_timeframe_bars", no_bars)
     monkeypatch.setattr(sched_mod, "is_symbol_trading_open", lambda *a, **k: True)
+    from backend.app.core.instruments import SESSION_COMPATIBILITY_MATRIX
+
+    monkeypatch.setitem(SESSION_COMPATIBILITY_MATRIX, "BRENTCash#", {"allowed_windows_utc": [], "disabled": True})
     pair = db_session.query(TradingPairBot).filter_by(symbol="BRENTCash#").one()
     pair.enabled = pair.scalp_enabled = pair.swing_enabled = True
     db_session.commit()

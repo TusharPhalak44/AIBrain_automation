@@ -758,10 +758,14 @@ SESSION_COMPATIBILITY_MATRIX: Dict[str, Dict[str, Any]] = {
         },
         "disabled": False,
     },
+    # Same hours as OILCash#. The energy cap allows one open position across the two, and the spread cap still applies.
     "BRENTCash#": {
-        "allowed_windows_utc": [],
-        "blocked_labels": {},
-        "disabled": True,
+        "allowed_windows_utc": [(1 * 60 + 30, 15 * 60 + 30)],
+        "blocked_labels": {
+            (0, 1 * 60 + 30): "PAUSED · PRE-PIT LIQUIDITY",
+            (15 * 60 + 30, 24 * 60): "PAUSED · POST-PIT CLOSE",
+        },
+        "disabled": False,
     },
 }
 
