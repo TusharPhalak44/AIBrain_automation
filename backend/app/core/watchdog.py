@@ -106,6 +106,71 @@ class WatchdogService:
         self.ea_heartbeats: Dict[str, datetime] = {}
         self._terminal_files_dir: Optional[Path] = None
         self._last_ea_db_sync: Optional[datetime] = None
+        self.broker_lost_since_utc: Optional[datetime] = None
+        self._broker_loss_reported: bool = False
+
+    @property
+    def broker_link_ok(self) -> bool:
+        """False while the MT5 terminal runs but has no connection to the broker (prices are frozen)."""
+        return self.broker_lost_since_utc is None
+
+    def track_broker_link(self, terminal_online: bool, app_connected: bool, now: datetime) -> Optional[str]:
+        """Follow the terminal's broker link. Returns 'LOST' once an outage passes 2 minutes and 'RESTORED' after it."""
+        if terminal_online:
+            reported = self._broker_loss_reported
+            if not reported:
+                self.broker_lost_since_utc = None
+            return "RESTORED" if reported else None
+        if self.broker_lost_since_utc is None:
+            if not app_connected:
+                return None  # the app itself is not connected: already shown as offline
+            self.broker_lost_since_utc = now
+        if not self._broker_loss_reported and (now - self.broker_lost_since_utc).total_seconds() >= 120:
+            self._broker_loss_reported = True
+            return "LOST"
+        return None
+
+    async def report_broker_link(self, change: str, now: datetime) -> None:
+        """Log, store and send one alert for a lost or restored broker link."""
+        since = self.broker_lost_since_utc or now
+        minutes = int((now - since).total_seconds() // 60)
+        lost = change == "LOST"
+        if lost:
+            title = "MetaTrader lost its broker connection"
+            details = "Prices are frozen, so no pair is scanned and no trade can open or be managed. Check the internet connection."
+            logger.critical(f"BROKER_LINK_LOST since {since.isoformat()}: {details}")
+        else:
+            title = "MetaTrader is connected to the broker again"
+            details = f"The connection was down for {minutes} minutes."
+            logger.warning(f"BROKER_LINK_RESTORED after {minutes} min (lost {since.isoformat()})")
+            self._broker_loss_reported = False
+            self.broker_lost_since_utc = None
+        try:
+            from backend.app.db.models import SystemHealthEvent
+            from backend.app.db.session import SessionLocal
+
+            with SessionLocal() as session:
+                session.add(
+                    SystemHealthEvent(
+                        component="BROKER_LINK",
+                        severity="CRITICAL" if lost else "INFO",
+                        title=title,
+                        details_json=json.dumps({"lost_since_utc": since.isoformat(), "minutes": minutes}),
+                        event_time_utc=now,
+                    )
+                )
+                session.commit()
+        except Exception as exc:
+            logger.warning(f"Broker link event could not be stored: {exc}")
+        try:
+            from backend.app.ai_brain.telegram_notifier import telegram_notifier
+
+            await telegram_notifier.notify_system_guardrail(
+                "BROKER_LINK", title, details, "No action needed" if not lost else "Waiting for the connection",
+                severity="CRITICAL" if lost else "INFO", bypass_dedup=True,
+            )
+        except Exception as exc:
+            logger.warning(f"Broker link alert could not be sent: {exc}")
 
     def spool_closed_deal(self, deal_data: Dict[str, Any]) -> bool:
         """
@@ -464,6 +529,13 @@ class WatchdogService:
 
                 # 2. Check MT5 (via mt5_actor)
                 self.mt5_healthy = await self.check_mt5()
+                from backend.app.mt5_bridge.connector import mt5_connector
+
+                _link_now = datetime.now(timezone.utc)
+                change = self.track_broker_link(self.mt5_healthy, bool(mt5_connector.is_connected), _link_now)
+                if change:
+                    # In the background: a slow alert during an outage must not delay the EA heartbeat below
+                    self._link_report_task = asyncio.create_task(self.report_broker_link(change, _link_now))
 
                 # 3. Write 5s Python->EA heartbeat file for EA dead-man backstop
                 self.write_python_heartbeat()

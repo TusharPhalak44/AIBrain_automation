@@ -1943,12 +1943,13 @@ class StrategyGenerator:
         override_dsl_raw: Optional[Dict[str, Any]] = None,
         sample_df: Optional[pd.DataFrame] = None,
         retest_style: Optional[str] = None,
+        template_only: bool = False,
     ) -> Tuple[AIStrategyProposal, Optional[AIInventedSetup]]:
         """Invent a NEW Building-Block DSL setup family, validate schema+AST+no-lookahead, dedup by logic hash.
 
         Tagged strictly with `source = 'LLM_NEW_SETUP'` (`created_by = 'LLM_NEW_SETUP'`).
         `retest_style` switches on the breakout-retest focus: retest entry, swing-by-swing targets, and
-        the confirmation style that is part of its own logic.
+        the confirmation style that is part of its own logic. `template_only` builds the strategy without the AI.
         """
         context = build_research_context(db, pairs=pairs, setups=setups)
         existing_rows = db.query(AIInventedSetup).order_by(desc(AIInventedSetup.id)).all()
@@ -1972,7 +1973,11 @@ class StrategyGenerator:
                 retest_style=retest_style,
             )
             self._last_llm_model_used = None
-            llm_out = self._call_llm(db, prompt, symbol=target_symbol, call_purpose="AI_NEW_SETUP_INVENTION")
+            llm_out = (
+                None
+                if template_only
+                else self._call_llm(db, prompt, symbol=target_symbol, call_purpose="AI_NEW_SETUP_INVENTION")
+            )
             if llm_out is not None:
                 raw_dsl = llm_out
                 if retest_style and isinstance(llm_out, dict):

@@ -46,7 +46,7 @@ async def get_health(request: Request, db: Session = Depends(get_db)):
             "current_time_ist": to_ist_str(now),
             "components": {
                 "mysql": db_ok and watchdog.db_healthy,
-                "mt5_bridge": bool(mt5_connector.is_connected),
+                "mt5_bridge": bool(mt5_connector.is_connected) and watchdog.broker_link_ok,
                 "watchdog": bool(watchdog._running),
             },
         }
@@ -86,7 +86,8 @@ async def get_health(request: Request, db: Session = Depends(get_db)):
                 "offline_spool_records": len(watchdog.get_spooled_records()),
             },
             "mt5_bridge": {
-                "is_connected": mt5_connector.is_connected,
+                "is_connected": bool(mt5_connector.is_connected) and watchdog.broker_link_ok,
+                "broker_lost_since_utc": watchdog.broker_lost_since_utc.isoformat() if watchdog.broker_lost_since_utc else None,
                 "active_profile": mt5_connector.connected_account_type,
             },
             "watchdog": {
@@ -120,9 +121,13 @@ async def execute_smoke_check(db: Session = Depends(get_db)):
 
     # 2. MT5 IPC Bridge
     results["mt5_bridge"] = {
-        "status": "PASS" if mt5_connector.is_connected else "STANDBY",
-        "message": f"Connected ({mt5_connector.connected_account_type})" if mt5_connector.is_connected else "Terminal disconnected",
-        "is_connected": mt5_connector.is_connected,
+        "status": "FAIL" if not watchdog.broker_link_ok else ("PASS" if mt5_connector.is_connected else "STANDBY"),
+        "message": (
+            "MetaTrader is open but has no connection to the broker"
+            if not watchdog.broker_link_ok
+            else (f"Connected ({mt5_connector.connected_account_type})" if mt5_connector.is_connected else "Terminal disconnected")
+        ),
+        "is_connected": bool(mt5_connector.is_connected) and watchdog.broker_link_ok,
     }
 
     # 3. Watchdog & Spool

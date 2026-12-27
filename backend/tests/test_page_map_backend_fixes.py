@@ -225,7 +225,9 @@ async def test_live_radar_wires_shadow_dsl_combination_without_orders(db_session
 
     sched = LiveIntervalScheduler(session_factory=sessionmaker(bind=db_session.get_bind()))
     # Patch Gemini analyze_pair to deterministic WAIT so only the wired factory combination runs
-    with patch("backend.app.ai_brain.scheduler.gemini_supervisor.analyze_pair", new_callable=AsyncMock) as mock_gem:
+    with patch("backend.app.ai_brain.scheduler.is_symbol_trading_open", return_value=True), patch(
+        "backend.app.ai_brain.scheduler.gemini_supervisor.analyze_pair", new_callable=AsyncMock
+    ) as mock_gem:
         mock_gem.return_value = SimpleNamespace(
             id=None,
             decision="WAIT",

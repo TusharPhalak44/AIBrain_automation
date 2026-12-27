@@ -231,6 +231,63 @@ const Chips: React.FC<{ label: string; items: { id: string; label: string }[]; s
   </div>
 );
 
+const LAST_RESULT: Record<string, string> = { PASS: "Passed", PROBATION: "On trial", NO_SIGNALS: "Found no trades" };
+
+/** One line per market, so a market with no strategy card still shows what was tested and how it went. */
+const MarketProgress: React.FC<{ status: any }> = ({ status }) => {
+  const [rows, setRows] = useState<any[] | null>(null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    if (!status) return;
+    let live = true;
+    api.aiResearch
+      .getMarkets()
+      .then((r) => live && (setRows(r), setFailed(false)))
+      .catch(() => live && setFailed(true));
+    return () => {
+      live = false;
+    };
+  }, [status]);
+  if (failed) return <div className="text-xs text-amber-300">Market progress could not be loaded. Press refresh to try again.</div>;
+  if (!rows) return null;
+  return (
+    <section className="space-y-2">
+      <h3 className="text-sm font-bold text-slate-100">Progress by market</h3>
+      <div className="overflow-x-auto border border-slate-800 rounded-lg">
+        <table className="w-full text-xs text-left text-slate-300">
+          <thead className="text-slate-500">
+            <tr>
+              <th className="p-2 font-normal">Market</th>
+              <th className="p-2 font-normal">Tested</th>
+              <th className="p-2 font-normal">Kept</th>
+              <th className="p-2 font-normal">Latest test</th>
+              <th className="p-2 font-normal">Can it trade?</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((r) => (
+              <tr key={r.symbol} className="border-t border-slate-800">
+                <td className="p-2 font-bold text-white">{r.symbol.replace("#", "")}</td>
+                <td className="p-2">{r.tested}</td>
+                <td className={`p-2 ${r.kept > 0 ? "text-emerald-300 font-bold" : ""}`}>{r.kept}</td>
+                <td className="p-2">
+                  {r.last_verdict
+                    ? `${LAST_RESULT[r.last_verdict] || "Failed"}${
+                        r.last_trades > 0 ? `, profit factor ${r.last_pf.toFixed(2)} over ${r.last_trades} trades` : ""
+                      } · ${r.last_tested_ist}`
+                    : "Not tested yet"}
+                </td>
+                <td className={`p-2 ${r.can_scan ? "" : "text-amber-300"}`}>{r.can_scan ? "Yes" : r.scan_note}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <p className="text-xs text-slate-500">A profit factor above 1 means the test made money. A strategy must also pass the other checks to be kept.</p>
+    </section>
+  );
+};
+
 interface Props {
   status: any | null;
   wallet: any[];
@@ -369,6 +426,8 @@ export const StrategyOverview: React.FC<Props> = ({ status, wallet, loading, pai
         )}
         {showRetired && retired.map((w) => <StrategyCard key={w.id} w={w} accountIsDemo={accountIsDemo} onChanged={onRefresh} />)}
       </section>
+
+      <MarketProgress status={status} />
 
       <section className="border border-slate-800 rounded-lg">
         <button

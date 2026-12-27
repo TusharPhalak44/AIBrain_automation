@@ -733,6 +733,7 @@ export const api = {
 
   aiResearch: {
     getStatus: () => request<any>("/api/ai-research/status"),
+    getMarkets: () => request<any[]>("/api/ai-research/markets"),
     updateConfig: (payload: {
       daily_trial_budget?: number;
       daily_token_budget?: number;

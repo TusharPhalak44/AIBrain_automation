@@ -159,3 +159,11 @@ def test_historical_news_rejects_bad_dates_clearly(client):
     assert bad.status_code == 422
     ok = client.get("/api/data/news/historical", params={"start_utc": "2026-12-01", "end_utc": "2026-12-02"})
     assert ok.status_code == 200 and "events" in ok.json()
+
+
+def test_research_markets_lists_every_market(client):
+    pairs = client.get("/api/ai-research/status").json()["enabled_pairs"]
+    res = client.get("/api/ai-research/markets")
+    assert res.status_code == 200
+    assert [r["symbol"] for r in res.json()] == pairs
+    assert all({"tested", "kept", "last_verdict", "can_scan", "scan_note"} <= set(r) for r in res.json())

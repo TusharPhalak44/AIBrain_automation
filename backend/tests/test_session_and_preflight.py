@@ -630,7 +630,7 @@ def test_select_next_research_target_skips_dont_rule_cells_before_gemini(db_sess
     assert (sym, setup) == ("GOLD#", "liquidity_sweep_fvg_v1")
 
 
-def test_wait_radar_plan_rechecks_dealing_range_spread_and_rr_at_trigger(db_session):
+def test_wait_radar_plan_rechecks_dealing_range_spread_and_rr_at_trigger(db_session, request):
     import asyncio
     from datetime import datetime, timedelta, timezone
     from decimal import Decimal
@@ -687,6 +687,8 @@ def test_wait_radar_plan_rechecks_dealing_range_spread_and_rr_at_trigger(db_sess
         return_value={"allowed": True, "reason": "TEST_SESSION_OPEN"},
     )
     session_ok.start()
+    request.addfinalizer(patch.stopall)  # a failure below must not leak the patches into other tests
+    patch("backend.app.ai_brain.gate_chain.is_symbol_trading_open", return_value=True).start()  # weekend runs
 
     # 1. Dealing range > 85% MUST block BUY at trigger time (no bypass for WAIT+radar plans)
     r_dr = asyncio.run(
@@ -744,7 +746,7 @@ def test_wait_radar_plan_rechecks_dealing_range_spread_and_rr_at_trigger(db_sess
     )
     assert r_rr["dispatched"] is False
     assert "GEOMETRY" in str(r_rr["status"]).upper() or "R:R" in str(r_rr.get("reason", ""))
-    session_ok.stop()
+    patch.stopall()
 
 
 def test_probation_pack_adapter_and_lifecycle_hydration(db_session):

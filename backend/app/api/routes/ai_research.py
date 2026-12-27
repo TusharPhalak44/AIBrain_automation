@@ -363,6 +363,38 @@ def get_ai_research_status(db: Session = Depends(get_db)) -> Dict[str, Any]:
     }
 
 
+@router.get("/markets")
+def get_research_markets(db: Session = Depends(get_db)) -> List[Dict[str, Any]]:
+    """Test progress and latest result for each researched market, and whether that market can trade at all."""
+    from backend.app.api.routes.ai_brain import pair_scan_state
+    from backend.app.db.models import StrategyResearchLog, StrategyWallet, TradingPairBot
+
+    pairs, _, _ = parse_config_lists(get_or_create_research_config(db))
+    bots = {str(b.symbol).upper(): b for b in db.query(TradingPairBot).all()}
+    tested = StrategyResearchLog.verdict.in_(("PASS", "PROBATION", "FAIL", "NO_SIGNALS"))
+    out = []
+    for sym in pairs:
+        rows = db.query(StrategyResearchLog).filter(StrategyResearchLog.pair == sym, tested)
+        last = rows.order_by(StrategyResearchLog.ts.desc(), StrategyResearchLog.id.desc()).first()
+        bot = bots.get(str(sym).upper())
+        state = pair_scan_state(bot) if bot is not None else {"can_scan": False, "scan_note": "Not set up for trading"}
+        out.append(
+            {
+                "symbol": sym,
+                "tested": rows.count(),
+                "kept": db.query(StrategyWallet)
+                .filter(StrategyWallet.symbol == sym, StrategyWallet.status != "RETIRED")
+                .count(),
+                "last_verdict": last.verdict if last else None,
+                "last_pf": float(last.pf) if last else None,
+                "last_trades": int(last.trades) if last else None,
+                "last_tested_ist": to_ist_str(last.ts) if last else None,
+                **state,
+            }
+        )
+    return out
+
+
 @router.put("/config")
 @router.post("/config")
 def update_ai_research_config(payload: ResearchConfigUpdateSchema, db: Session = Depends(get_db)) -> Dict[str, Any]:

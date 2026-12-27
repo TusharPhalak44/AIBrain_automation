@@ -37,6 +37,10 @@
 - Every Lab signal was refused with `BLOCKED_HTF_COUNTER_TREND`: the dispatch step never handed the trend to that check,
   so it always read "neutral". No Lab strategy could trade before 23 Dec 2026.
   `test_lab_signal_becomes_a_recorded_demo_trade` covers the path from signal to recorded trade.
+- When Gemini could not be reached, research retried the same market every hour and tested nothing. Built-in retest
+  strategies are now tested during the outage, and the AI is tried again when its waiting time ends.
+- The terminal can run without a broker connection, which freezes prices. The watchdog now records this as `BROKER_LINK`
+  after 2 minutes, shows MT5 as offline and sends an alert.
 
 ## Known limit
 

@@ -36,6 +36,7 @@ interface RiskPairSettingsTabProps {
 interface PairConfigState {
   enabled: boolean;
   max_spread_points: number;
+  scan_note?: string | null;
 }
 
 export const RiskPairSettingsTab: React.FC<RiskPairSettingsTabProps> = ({
@@ -88,6 +89,7 @@ export const RiskPairSettingsTab: React.FC<RiskPairSettingsTabProps> = ({
                 ...updated[p.symbol],
                 enabled: p.enabled ?? updated[p.symbol].enabled,
                 max_spread_points: p.max_spread_points ?? updated[p.symbol].max_spread_points,
+                scan_note: p.scan_note ?? null,
               };
             }
           });
@@ -512,13 +514,18 @@ export const RiskPairSettingsTab: React.FC<RiskPairSettingsTabProps> = ({
                       <button
                         onClick={() => handleTogglePair(inst.symbol)}
                         className={`px-3 py-1 rounded-lg text-[10px] font-bold transition ${
-                          conf.enabled
+                          conf.enabled && conf.scan_note
+                            ? "bg-amber-950 text-amber-300 border border-amber-800 hover:bg-amber-900"
+                            : conf.enabled
                             ? "bg-emerald-950 text-emerald-400 border border-emerald-800 hover:bg-emerald-900"
                             : "bg-slate-900 text-slate-500 border border-slate-800 hover:text-slate-300"
                         }`}
                       >
-                        {conf.enabled ? "ACTIVE SCAN" : "DISABLED"}
+                        {conf.enabled ? (conf.scan_note ? "NOT SCANNED" : "ACTIVE SCAN") : "DISABLED"}
                       </button>
+                      {conf.enabled && conf.scan_note && (
+                        <div className="mt-1 text-[10px] text-amber-300 font-sans">{conf.scan_note}</div>
+                      )}
                     </td>
                   </tr>
                 );

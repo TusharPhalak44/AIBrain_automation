@@ -525,3 +525,91 @@ def test_trade_opener_labels(source, mode, kind):
     from backend.app.api.routes.trades import trade_opened_by
 
     assert trade_opened_by(SimpleNamespace(signal_source=source, combination_id=None, mode=mode))["kind"] == kind
+
+
+def test_research_keeps_moving_when_the_ai_is_unreachable(db_session):
+    """An AI outage costs one cycle, then built-in strategies are proposed and the back-off stays in place."""
+    from unittest.mock import patch
+
+    from backend.app.strategy_factory.research_scheduler import AIResearchScheduler, get_or_create_research_config
+    from backend.app.strategy_factory.strategy_generator import LLMProposalError, StrategyGenerator
+
+    cfg = get_or_create_research_config(db_session)
+    before = (cfg.research_focus, cfg.enabled_pairs_json, cfg.timeframes_json)
+    cfg.research_focus, cfg.enabled_pairs_json, cfg.timeframes_json = "BREAKOUT_RETEST", '["AUDUSD#", "USDCAD#"]', '["H1"]'
+    cfg.llm_backoff_until_utc, cfg.llm_consecutive_failures = None, 0
+    db_session.commit()
+    gen = StrategyGenerator(use_llm=True)
+    calls = []
+
+    def down(*a, **k):
+        calls.append(1)
+        raise LLMProposalError("LLM_SSL_ERROR", "certificate not trusted", model_id="m")
+
+    try:
+        with (
+            patch.object(gen, "_call_llm", side_effect=down),
+            patch(
+                "backend.app.strategy_factory.research_scheduler.check_real_data_readiness",
+                return_value=(True, None, {"span_days": 800.0}, "mock", None),
+            ),
+        ):
+            sched = AIResearchScheduler(generator=gen)
+            first = sched.run_single_cycle(db_session, force_execute=False)
+            rest = [sched.run_single_cycle(db_session, force_execute=False) for _ in range(2)]
+        assert first["status"] == "LLM_ERROR" and len(calls) == 1
+        assert [r["status"] for r in rest] == ["QUEUED_FOR_REVIEW"] * 2, rest
+        assert {r["symbol"] for r in rest} == {"AUDUSD#", "USDCAD#"}
+        db_session.refresh(cfg)
+        assert cfg.llm_backoff_until_utc is not None and cfg.llm_consecutive_failures == 1
+    finally:
+        cfg.research_focus, cfg.enabled_pairs_json, cfg.timeframes_json = before
+        cfg.llm_backoff_until_utc, cfg.llm_consecutive_failures, cfg.llm_last_error = None, 0, None
+        db_session.commit()
+
+
+def test_broker_link_loss_is_reported_once_and_cleared():
+    from datetime import datetime, timezone
+
+    from backend.app.core.watchdog import WatchdogService
+
+    wd, t0 = WatchdogService(), datetime(2026, 12, 23, tzinfo=timezone.utc)
+    at = lambda s: t0 + timedelta(seconds=s)  # noqa: E731
+    assert wd.track_broker_link(False, False, t0) is None and wd.broker_link_ok  # app never connected
+    assert wd.track_broker_link(False, True, t0) is None and not wd.broker_link_ok
+    assert wd.track_broker_link(True, True, at(30)) is None and wd.broker_link_ok  # a short drop raises no alert
+    wd.track_broker_link(False, True, at(60))
+    assert wd.track_broker_link(False, True, at(181)) == "LOST"
+    assert wd.track_broker_link(False, True, at(300)) is None and not wd.broker_link_ok
+    assert wd.track_broker_link(True, True, at(400)) == "RESTORED"
+
+
+@pytest.mark.asyncio
+async def test_broker_link_report_is_stored(db_session, monkeypatch):
+    from unittest.mock import AsyncMock, patch
+
+    from backend.app.core.watchdog import WatchdogService
+    from backend.app.db.models import SystemHealthEvent
+
+    monkeypatch.setattr("backend.app.db.session.SessionLocal", lambda: db_session)
+    wd, now = WatchdogService(), now_utc()
+    wd.broker_lost_since_utc, wd._broker_loss_reported = now - timedelta(minutes=5), True
+    with patch(
+        "backend.app.ai_brain.telegram_notifier.telegram_notifier.notify_system_guardrail", new_callable=AsyncMock
+    ) as send:
+        await wd.report_broker_link("LOST", now)
+        await wd.report_broker_link("RESTORED", now)
+    assert send.await_count == 2 and wd.broker_link_ok
+    assert db_session.query(SystemHealthEvent).filter_by(component="BROKER_LINK").count() >= 2
+
+
+def test_pair_scan_state_names_the_reason():
+    from backend.app.api.routes.ai_brain import pair_scan_state
+
+    def state(sym, on=True, scalp=True, swing=True):
+        return pair_scan_state(SimpleNamespace(symbol=sym, enabled=on, scalp_enabled=scalp, swing_enabled=swing))
+
+    assert state("GOLD#") == {"can_scan": True, "scan_note": None}
+    assert not state("GOLD#", on=False)["can_scan"]
+    assert "both" in state("ETHUSD#", scalp=False, swing=False)["scan_note"]
+    assert "rule" in state("BRENTCash#")["scan_note"]

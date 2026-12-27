@@ -1008,6 +1008,20 @@ class ScannerConfigSchema(BaseModel):
     pair_configs: Optional[Dict[str, Dict[str, Any]]] = None
 
 
+def pair_scan_state(p: TradingPairBot) -> Dict[str, Any]:
+    """Whether the main scan can ever look at this pair, and the plain reason when it cannot."""
+    from backend.app.core.instruments import check_session_compatibility
+
+    reason = None
+    if not p.enabled:
+        reason = "Switched off"
+    elif not p.scalp_enabled and not p.swing_enabled:
+        reason = "Scalp and swing are both switched off"
+    elif all(check_session_compatibility(p.symbol, mode=m).get("disabled") for m in ("SCALP", "SWING")):
+        reason = "Turned off by a fixed trading rule"
+    return {"can_scan": reason is None, "scan_note": reason}
+
+
 @router.get("/scanner/config")
 def get_scanner_config(db: Session = Depends(get_db)):
     """Get active dynamic scanning intervals, timeframe matrix, and active pairs."""
@@ -1026,6 +1040,7 @@ def get_scanner_config(db: Session = Depends(get_db)):
                 "enabled": p.enabled,
                 "scalp_enabled": p.scalp_enabled,
                 "swing_enabled": p.swing_enabled,
+                **pair_scan_state(p),
                 "scan_interval_sec": p.scan_interval_sec,
                 "max_spread_points": p.max_spread_points,
             }

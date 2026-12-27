@@ -1628,12 +1628,15 @@ class AIResearchScheduler:
             }
 
         now = now_utc()
+        template_only = False
         # 1. Hard LLM exponential backoff check (never retry in a tight loop!)
         if self.generator.use_llm and override_raw_spec is None and cfg.llm_backoff_until_utc is not None:
             bo_dt = cfg.llm_backoff_until_utc
             if bo_dt.tzinfo is None:
                 bo_dt = bo_dt.replace(tzinfo=timezone.utc)
-            if now < bo_dt:
+            if now < bo_dt and retest_focus:
+                template_only = True  # built-in retest strategies keep every market moving while the AI is unreachable
+            elif now < bo_dt:
                 rem_sec = max(1, int((bo_dt - now).total_seconds()))
                 msg = (
                     f"LLM_BACKOFF: Backing off for {rem_sec}s until {bo_dt.isoformat()} "
@@ -1717,6 +1720,7 @@ class AIResearchScheduler:
                     override_dsl_raw=override_dsl_raw,
                     sample_df=ready_sample_df,
                     retest_style=retest_style,
+                    template_only=template_only,
                 )
                 target_setup = proposal.setup_type
             else:
@@ -1785,6 +1789,10 @@ class AIResearchScheduler:
             db.commit()
             db.refresh(err_prop)
             logger.warning(f"AI Strategy Lab LLM failure ({err_class}): {llm_err.message}; backing off {backoff_sec}s")
+            if retest_focus:
+                # One unreachable AI must not freeze research on one market: the next cycle uses a built-in strategy
+                cfg.last_cycle_summary += " Built-in retest strategies are tested until the AI is back."
+                db.commit()
             return {
                 "status": "LLM_ERROR",
                 "code": llm_err.code,
@@ -1804,7 +1812,7 @@ class AIResearchScheduler:
             }
 
         # Successful LLM generation resets backoff state
-        if cfg.llm_consecutive_failures or cfg.llm_backoff_until_utc is not None:
+        if not template_only and (cfg.llm_consecutive_failures or cfg.llm_backoff_until_utc is not None):
             cfg.llm_consecutive_failures = 0
             cfg.llm_backoff_until_utc = None
             cfg.llm_last_error = None

@@ -533,7 +533,9 @@ async def test_end_to_end_propose_dsl_factory_shadow_radar_to_demo_gatechain(db_
     tfs = {"M1": df_live, "M15": df_live, "H1": df_live, "H4": df_live, "D1": df_live}
     trades_before = db_session.query(TradeLedger).count()
     sched = LiveIntervalScheduler(session_factory=sessionmaker(bind=db_session.get_bind()))
-    with patch("backend.app.ai_brain.scheduler.gemini_supervisor.analyze_pair", new_callable=AsyncMock) as mock_gem:
+    with patch("backend.app.ai_brain.scheduler.is_symbol_trading_open", return_value=True), patch(
+        "backend.app.ai_brain.scheduler.gemini_supervisor.analyze_pair", new_callable=AsyncMock
+    ) as mock_gem:
         mock_gem.return_value = SimpleNamespace(
             id=None, decision="WAIT", recommended_mode="SCALP", confidence=Decimal("0.5"),
             entry_price=Decimal("0"), stop_loss=Decimal("0"), tp1=Decimal("0"), tp2=Decimal("0"),
