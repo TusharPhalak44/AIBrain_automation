@@ -19,6 +19,9 @@ Measured median spread % of SL on R:R-valid setups (SCALP / SWING):
   GBPJPY 15.0 / 11.7, EURUSD 18.1 / 14.6, GBPUSD 18.4 / 14.3, USDCAD 25.8 / 20.1, AUDUSD 24.0 / 20.4,
   ETHUSD 27.9 / 25.2, SOLUSD ~84 / ~92, XRPUSD ~72 / ~72.
 SOLUSD# and XRPUSD# spreads on this account are far above any sane cap, so they stay effectively blocked.
+
+28 Dec 2026: `MAX_SPREAD_PCT_OF_SL` limits every pair to 15%, with no tolerance on top. In a 400-day replay of all
+14 pairs, entries above 15% lost in both halves (docs/PAIR_REPLAY_2026-12-28.md). Lower per-pair caps still apply.
 """
 
 from typing import Dict, Optional, Tuple
@@ -34,6 +37,9 @@ SWING_TP2_FALLBACK_R = 2.5
 
 # Legacy caps, still used for any symbol that has no calibrated entry.
 LEGACY_SPREAD_CAP_PCT: Dict[str, float] = {"SCALP": 15.0, "SWING": 6.0}
+
+# No pair or mode may pay more than this share of its stop in spread (approved by the owner on 28 Dec 2026).
+MAX_SPREAD_PCT_OF_SL = 15.0
 
 # (SCALP cap %, SWING cap %) of SL distance, keyed by canonical symbol.
 SPREAD_CAP_PCT_OF_SL: Dict[str, Tuple[float, float]] = {
@@ -78,14 +84,14 @@ def get_max_spread_pct_of_sl(symbol: Optional[str], mode: str) -> float:
     caps = SPREAD_CAP_PCT_OF_SL.get(key) if key else None
     if caps is None:
         return LEGACY_SPREAD_CAP_PCT[mode_u]
-    return float(caps[0] if mode_u == "SCALP" else caps[1])
+    return min(float(caps[0] if mode_u == "SCALP" else caps[1]), MAX_SPREAD_PCT_OF_SL)
 
 
 def get_effective_spread_cap_pct_of_sl(symbol: Optional[str], mode: str, tolerance: float = 0.10) -> float:
-    """Effective spread cap % of SL with +10% tolerance (e.g. 12.2% vs 12.0% passes)."""
-    return round(get_max_spread_pct_of_sl(symbol, mode) * (1.0 + float(tolerance)), 4)
+    """Effective spread cap % of SL with +10% tolerance (e.g. 12.2% vs 12.0% passes), never above the 15% limit."""
+    return min(round(get_max_spread_pct_of_sl(symbol, mode) * (1.0 + float(tolerance)), 4), MAX_SPREAD_PCT_OF_SL)
 
 
 def all_caps() -> Dict[str, Dict[str, float]]:
     """Caps table for API/UI display."""
-    return {sym: {"SCALP": c[0], "SWING": c[1]} for sym, c in SPREAD_CAP_PCT_OF_SL.items()}
+    return {sym: {m: get_max_spread_pct_of_sl(sym, m) for m in ("SCALP", "SWING")} for sym in SPREAD_CAP_PCT_OF_SL}

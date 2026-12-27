@@ -5,23 +5,34 @@ import pandas as pd
 
 from backend.app.ai_brain.gemini_supervisor import build_supervisor_prompt
 from backend.app.ai_brain.swing_structure_engine import compute_short_horizon_targets
-from backend.app.core.friction_caps import LEGACY_SPREAD_CAP_PCT, get_max_spread_pct_of_sl
+from backend.app.core.friction_caps import (
+    LEGACY_SPREAD_CAP_PCT,
+    all_caps,
+    get_effective_spread_cap_pct_of_sl,
+    get_max_spread_pct_of_sl,
+)
 from backend.app.core.risk_engine import risk_engine
 
 
 def test_caps_resolve_per_pair_mode_and_alias():
-    assert get_max_spread_pct_of_sl("EURUSD#", "SWING") == 18.0
-    assert get_max_spread_pct_of_sl("EURUSD", "SCALP") == 22.0
+    assert get_max_spread_pct_of_sl("EURUSD#", "SWING") == 15.0
+    assert get_max_spread_pct_of_sl("EURUSD", "SCALP") == 15.0
     assert get_max_spread_pct_of_sl("GOLD#", "SWING") == 12.0
     assert get_max_spread_pct_of_sl(None, "SWING") == LEGACY_SPREAD_CAP_PCT["SWING"]
     assert get_max_spread_pct_of_sl("UNKNOWN#", "SCALP") == LEGACY_SPREAD_CAP_PCT["SCALP"]
 
 
+def test_no_pair_pays_more_than_15_percent_of_its_stop():
+    for sym, caps in all_caps().items():
+        for mode, cap in caps.items():
+            assert cap <= 15.0 and get_effective_spread_cap_pct_of_sl(sym, mode) <= 15.0, (sym, mode)
+
+
 def test_gate_uses_per_pair_cap():
-    # EURUSD SWING: 2-pip spread on a 12-pip stop = 16.7% -> passes the 18% EURUSD cap (failed the old 6% cap)
+    # EURUSD SWING: 1.7-pip spread on a 12-pip stop = 14.2% -> passes the 15% cap (failed the old 6% cap)
     kwargs = dict(
         direction="SELL", entry=1.07400, sl=1.07520, tp1=1.07200, tp2=1.07100, mode="SWING",
-        current_spread_price=0.00020, ltf_atr_14=0.00060,
+        current_spread_price=0.00017, ltf_atr_14=0.00060,
     )
     ok, msg = risk_engine.validate_trade_geometry_and_rr(symbol="EURUSD#", **kwargs)
     assert ok is True, msg
@@ -29,9 +40,9 @@ def test_gate_uses_per_pair_cap():
     assert ok_legacy is False and "Spread friction" in msg_legacy
 
     # Spread blowout above the pair cap is still blocked
-    kwargs["current_spread_price"] = 0.00030  # 25% of SL
+    kwargs["current_spread_price"] = 0.00019  # 15.8% of SL
     ok_wide, msg_wide = risk_engine.validate_trade_geometry_and_rr(symbol="EURUSD#", **kwargs)
-    assert ok_wide is False and "18.0%" in msg_wide
+    assert ok_wide is False and "15.0%" in msg_wide
 
 
 def test_prompt_states_the_same_cap_as_the_gate():
